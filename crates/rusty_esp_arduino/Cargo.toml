@@ -37,7 +37,7 @@ rusty_esp_iroh-host = { workspace = true, optional = true }
 tokio = { version = "1", features = ["rt", "time"], optional = true }
 rand = { version = "0.9", optional = true }
 rusty_esp_image-core = { workspace = true, features = ["std"], optional = true }
-rusty_jpeg = { version = "0.4", default-features = false, features = ["std"], optional = true }
+rusty_jpeg = { version = "0.5.2", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
