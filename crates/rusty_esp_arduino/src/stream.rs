@@ -14,7 +14,7 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusty_esp_core::error::{Error as CoreError, Result as CoreResult};
 use rusty_esp_core::media::{Codec, MediaPacket};
@@ -370,13 +370,24 @@ fn listen_status_inner(port: u16) -> Result<()> {
 fn answer_status(conn: TcpStream, handler: &StatusHandler) {
     let _ = conn.set_nodelay(true);
     let _ = conn.set_read_timeout(Some(REQUEST_TIMEOUT));
+    let started = Instant::now();
     let mut sink = TcpSink(conn);
     let mut head = [0u8; MAX_REQUEST_BYTES];
     let mut n = 0;
-    while n < head.len() && !http::head_complete(&head[..n]) {
+    while n < head.len() {
         match sink.0.read(&mut head[n..]) {
             Ok(0) | Err(_) => break,
             Ok(k) => n += k,
+        }
+        if http::head_complete(&head[..n]) {
+            break;
+        }
+        // The timeout is for the head, not for each read of it: a client
+        // that sends a byte a second would otherwise keep the one thread
+        // that answers every hub for as long as the buffer has room.
+        let left = REQUEST_TIMEOUT.saturating_sub(started.elapsed());
+        if left.is_zero() || sink.0.set_read_timeout(Some(left)).is_err() {
+            break;
         }
     }
     let _ = match http::parse_request(&head[..n], None) {
