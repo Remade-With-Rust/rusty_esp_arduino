@@ -462,19 +462,7 @@ impl MicRun {
                 amplitude,
             } => {
                 let channels = usize::from(format.channels).max(1);
-                let frames = n / (2 * channels);
-                let mut bytes = Vec::with_capacity(frames * 2 * channels);
-                for _ in 0..frames {
-                    let v =
-                        (f32::from(*amplitude) * (core::f32::consts::TAU * *phase).sin()) as i16;
-                    *phase += *step;
-                    if *phase >= 1.0 {
-                        *phase -= 1.0;
-                    }
-                    for _ in 0..channels {
-                        bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
+                let bytes = sine_block(n / (2 * channels), channels, *step, phase, *amplitude);
                 Pcm {
                     format: *format,
                     bytes,
@@ -496,6 +484,34 @@ impl MicRun {
             }
         }
     }
+}
+
+/// `frames` sample frames of a tone, every channel the same, continuing from
+/// `phase` (in turns). The oscillator runs on locals and each frame's bytes
+/// are written into a place that is already there: pushing them asked, two
+/// bytes at a time, whether the block had room.
+fn sine_block(
+    frames: usize,
+    channels: usize,
+    step: f32,
+    phase: &mut f32,
+    amplitude: i16,
+) -> Vec<u8> {
+    let mut bytes = vec![0u8; frames * 2 * channels];
+    let amplitude = f32::from(amplitude);
+    let mut at = *phase;
+    for frame in bytes.chunks_exact_mut(2 * channels) {
+        let v = ((amplitude * (core::f32::consts::TAU * at).sin()) as i16).to_le_bytes();
+        at += step;
+        if at >= 1.0 {
+            at -= 1.0;
+        }
+        for sample in frame.chunks_exact_mut(2) {
+            sample.copy_from_slice(&v);
+        }
+    }
+    *phase = at;
+    bytes
 }
 
 fn load_wav(path: &Path) -> Result<(PcmFormat, Vec<u8>)> {
@@ -821,6 +837,48 @@ mod tests {
             .max()
             .unwrap();
         assert!(peak > 7000 && peak <= 8000, "peak {peak}");
+    }
+
+    /// The block as it was first written, one push at a time.
+    fn sine_block_pushed(
+        frames: usize,
+        channels: usize,
+        step: f32,
+        phase: &mut f32,
+        amplitude: i16,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(frames * 2 * channels);
+        for _ in 0..frames {
+            let v = (f32::from(amplitude) * (core::f32::consts::TAU * *phase).sin()) as i16;
+            *phase += step;
+            if *phase >= 1.0 {
+                *phase -= 1.0;
+            }
+            for _ in 0..channels {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_tone_is_the_pushed_one_bit_for_bit() {
+        for channels in 1..=6 {
+            for freq in [0.0f32, 1.0, 440.0, 7_999.5, 15_999.0, 40_000.0, -300.0] {
+                for amplitude in [0, 1, 8000, i16::MAX, i16::MIN] {
+                    let step = freq / 16_000.0;
+                    let (mut a, mut b) = (0.0f32, 0.0f32);
+                    for frames in [0, 1, 7, 320, 333] {
+                        assert_eq!(
+                            sine_block(frames, channels, step, &mut a, amplitude),
+                            sine_block_pushed(frames, channels, step, &mut b, amplitude),
+                            "{channels} ch, {freq} Hz, {amplitude}"
+                        );
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
