@@ -50,6 +50,21 @@ impl Pcm {
     }
 }
 
+/// Put `bytes` in `held` without asking the heap for a buffer it already has.
+///
+/// The latest-frame slots hold one frame each and are refilled for every
+/// frame pushed. A buffer that is large enough is written over; one that is
+/// not is given back before the next is asked for, and the next is exactly as
+/// long as the frame, never a doubling.
+pub(crate) fn refill(held: &mut Vec<u8>, bytes: &[u8]) {
+    if held.capacity() < bytes.len() {
+        *held = Vec::new();
+        held.reserve_exact(bytes.len());
+    }
+    held.clear();
+    held.extend_from_slice(bytes);
+}
+
 /// Why a boot happened, as the board's reset logic names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetReason {
@@ -320,4 +335,35 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut dyn Board) -> Result<R>) -> Result<R> 
 #[must_use]
 pub fn millis() -> u64 {
     with(|b| Ok(b.millis())).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refill;
+
+    #[test]
+    fn a_refilled_buffer_holds_what_a_fresh_copy_would() {
+        let mut held = Vec::new();
+        let mut x = 0x2545_F491u32;
+        for i in 0..2000usize {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            // empty, one byte, and lengths that grow and shrink
+            let n = match i % 7 {
+                0 => 0,
+                1 => 1,
+                _ => (x % 5000) as usize,
+            };
+            let frame: Vec<u8> = (0..n).map(|k| (x as usize ^ (k * 31)) as u8).collect();
+            let (at, room) = (held.as_ptr(), held.capacity());
+            refill(&mut held, &frame);
+            assert_eq!(held, frame);
+            if n <= room {
+                assert_eq!((held.as_ptr(), held.capacity()), (at, room), "kept");
+            } else {
+                assert_eq!(held.capacity(), n, "exactly the frame, not a doubling");
+            }
+        }
+    }
 }

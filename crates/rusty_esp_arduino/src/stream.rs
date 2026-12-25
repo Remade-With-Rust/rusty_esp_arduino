@@ -25,7 +25,7 @@ use rusty_esp_video_esp::net::{
 };
 use rusty_esp_video_esp::udp_net::{RawUdpSender, RtpJpegSender, TxStats};
 
-use crate::board::{Jpeg, Pcm};
+use crate::board::{Jpeg, Pcm, refill};
 use crate::error::{self, Error, Result};
 
 /// RTP/JPEG and PCM datagrams are cut to fit this many bytes.
@@ -102,7 +102,14 @@ impl Slot {
     fn publish(&self, frame: &Jpeg) {
         let mut guard = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         guard.0 += 1;
-        guard.1 = Some(frame.clone());
+        match &mut guard.1 {
+            Some(held) => {
+                refill(&mut held.bytes, &frame.bytes);
+                (held.width, held.height) = (frame.width, frame.height);
+                held.timestamp = frame.timestamp;
+            }
+            empty => *empty = Some(frame.clone()),
+        }
         self.fresh.notify_all();
     }
 }
