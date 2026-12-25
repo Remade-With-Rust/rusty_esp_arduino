@@ -110,7 +110,9 @@ struct Cam {
     width: u16,
     height: u16,
     interval: Duration,
-    seq: u64,
+    /// When the next frame is due, from `started`: carried, not multiplied
+    /// out of a frame number (a 64-bit division per frame on this chip).
+    due: Duration,
 }
 
 struct Mic {
@@ -170,11 +172,10 @@ impl EspBoard {
         rusty_esp_core::time::Micros(self.started.elapsed().as_micros() as u64)
     }
 
-    /// Sleep until frame `seq` at `interval` is due, so the sketch's loop
+    /// Sleep until `due` after the start, so the sketch's loop
     /// runs at the configured rate rather than the sensor's.
-    fn pace(&self, seq: u64, interval: Duration) {
-        let due = self.started + interval.saturating_mul(u32::try_from(seq).unwrap_or(u32::MAX));
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+    fn pace(&self, due: Duration) {
+        if let Some(wait) = (self.started + due).checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
         }
     }
@@ -228,7 +229,7 @@ impl Board for EspBoard {
             width: u16::try_from(config.width).map_err(|_| CoreError::Unsupported)?,
             height: u16::try_from(config.height).map_err(|_| CoreError::Unsupported)?,
             interval: Duration::from_micros(1_000_000 / u64::from(config.fps)),
-            seq: 0,
+            due: Duration::ZERO,
         });
         Ok(())
     }
@@ -237,11 +238,11 @@ impl Board for EspBoard {
         let Some(cam) = self.camera.as_ref() else {
             return Err(Error::NotBegun("camera"));
         };
-        self.pace(cam.seq, cam.interval);
+        self.pace(cam.due);
         let Some(cam) = self.camera.as_mut() else {
             return Err(Error::NotBegun("camera"));
         };
-        cam.seq += 1;
+        cam.due = cam.due.saturating_add(cam.interval);
         let frame = cam.camera.grab(&mut cam.buf)?;
         let bytes = frame.coded().ok_or(CoreError::InvalidFormat)?;
         Ok(Some(Jpeg {

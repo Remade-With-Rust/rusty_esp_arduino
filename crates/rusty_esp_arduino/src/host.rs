@@ -290,14 +290,41 @@ impl HostBoard {
         Micros(self.started.elapsed().as_micros() as u64)
     }
 
-    /// Sleep until item `seq` of a stream at `interval` is due.
-    fn pace(&self, seq: u64, interval: Duration) {
+    /// Sleep until `due` after the board's start.
+    fn pace(&self, due: Duration) {
         if !self.paced {
             return;
         }
-        let due = self.started + interval.saturating_mul(u32::try_from(seq).unwrap_or(u32::MAX));
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+        if let Some(wait) = (self.started + due).checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
+        }
+    }
+}
+
+/// When each item of a stream at a fixed interval is due, counted from the
+/// board's start. The due time is carried and added to, not multiplied out of
+/// the item's number: a `Duration` product divides 64-bit nanoseconds, which
+/// on a 32-bit chip is a library call for every frame and block.
+struct Schedule {
+    interval: Duration,
+    /// `interval` times the items so far, at most `u32::MAX` of them.
+    due: Duration,
+    items: u32,
+}
+
+impl Schedule {
+    fn every(interval: Duration) -> Self {
+        Schedule {
+            interval,
+            due: Duration::ZERO,
+            items: 0,
+        }
+    }
+
+    fn step(&mut self) {
+        if let Some(items) = self.items.checked_add(1) {
+            self.items = items;
+            self.due = self.due.saturating_add(self.interval);
         }
     }
 }
@@ -320,13 +347,12 @@ enum CamState {
 
 struct CamRun {
     state: CamState,
-    interval: Duration,
-    seq: u64,
+    schedule: Schedule,
 }
 
 impl CamRun {
     fn grab(&mut self, timestamp: Micros) -> Result<Jpeg> {
-        self.seq += 1;
+        self.schedule.step();
         match &mut self.state {
             CamState::Pattern {
                 pattern,
@@ -446,13 +472,12 @@ impl MicState {
 struct MicRun {
     state: MicState,
     block_bytes: usize,
-    interval: Duration,
-    seq: u64,
+    schedule: Schedule,
 }
 
 impl MicRun {
     fn read(&mut self, timestamp: Micros) -> Pcm {
-        self.seq += 1;
+        self.schedule.step();
         let n = self.block_bytes;
         match &mut self.state {
             MicState::Sine {
@@ -574,8 +599,7 @@ impl Board for HostBoard {
         };
         self.cam = Some(CamRun {
             state,
-            interval: Duration::from_micros(1_000_000 / u64::from(config.fps)),
-            seq: 0,
+            schedule: Schedule::every(Duration::from_micros(1_000_000 / u64::from(config.fps))),
         });
         Ok(())
     }
@@ -584,7 +608,7 @@ impl Board for HostBoard {
         let Some(run) = self.cam.as_ref() else {
             return Err(Error::NotBegun("camera"));
         };
-        self.pace(run.seq, run.interval);
+        self.pace(run.schedule.due);
         let timestamp = self.now();
         let Some(run) = self.cam.as_mut() else {
             return Err(Error::NotBegun("camera"));
@@ -624,8 +648,7 @@ impl Board for HostBoard {
         self.mic = Some(MicRun {
             state,
             block_bytes,
-            interval: Duration::from_millis(u64::from(config.frame_ms)),
-            seq: 0,
+            schedule: Schedule::every(Duration::from_millis(u64::from(config.frame_ms))),
         });
         Ok(())
     }
@@ -634,7 +657,7 @@ impl Board for HostBoard {
         let Some(run) = self.mic.as_ref() else {
             return Err(Error::NotBegun("microphone"));
         };
-        self.pace(run.seq, run.interval);
+        self.pace(run.schedule.due);
         let timestamp = self.now();
         let Some(run) = self.mic.as_mut() else {
             return Err(Error::NotBegun("microphone"));
@@ -796,6 +819,31 @@ impl Board for HostBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_carried_due_time_is_the_multiplied_one() {
+        for interval in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_micros(1_000_000 / 15),
+            Duration::from_micros(33_333),
+            Duration::from_millis(20),
+            Duration::new(4_294_967_295, 999_999_999),
+        ] {
+            let mut s = Schedule::every(interval);
+            for seq in 0..50_000u32 {
+                assert_eq!(s.due, interval.saturating_mul(seq), "{interval:?} x {seq}");
+                s.step();
+            }
+            // and the last item that counts stays the last, as the product's did
+            s.items = u32::MAX - 1;
+            s.due = interval.saturating_mul(u32::MAX - 1);
+            for _ in 0..3 {
+                s.step();
+                assert_eq!(s.due, interval.saturating_mul(u32::MAX));
+            }
+        }
+    }
 
     #[test]
     fn jpeg_size_reads_sof0_and_refuses_non_jpegs() {
