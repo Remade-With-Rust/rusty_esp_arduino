@@ -16,7 +16,7 @@ Naming: `<board>-<track>-<demo>/`, for example `xiao-s3-sense-idf-mjpeg/`.
 Rules:
 
 - Depend on this repo's crates by **path** (`../../crates/rusty_esp_video`) inside a
-  firmware example; depend on siblings by git URL as usual.
+  firmware example; depend on siblings by published version.
 - Release profile for a chip: `opt-level = "s"` (or `"z"`), `lto = true`,
   `codegen-units = 1`, `panic = "abort"`.
 - A firmware example is not a test. The library's tests run on the host.

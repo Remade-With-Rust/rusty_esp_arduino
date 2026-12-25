@@ -43,14 +43,15 @@ esp-idf-svc = { version = "0.52", default-features = false }
 esp-idf-sys = "0.37"
 
 # The facade, by path (this repo); the board's peripherals from the image and
-# audio packages' chip crates, by git URL (the umbrella's patches point them
-# at the sibling checkouts).
+# audio packages' chip crates, by published version. Never by git URL: the
+# facade takes `rusty_esp_core` from crates.io, and a second one from git is a
+# different crate to the compiler, whose types do not match the first's.
 rusty_esp_arduino = { path = "../../crates/rusty_esp_arduino", default-features = false }
-rusty_esp_core = { git = "https://github.com/Remade-With-Rust/rusty_esp_core", default-features = false, features = ["std"] }
-rusty_esp_image-core = { git = "https://github.com/Remade-With-Rust/rusty_esp_image", default-features = false, features = ["std"] }
-rusty_esp_image-esp = { git = "https://github.com/Remade-With-Rust/rusty_esp_image", default-features = false, features = ["esp-idf"] }
-rusty_esp_audio-core = { git = "https://github.com/Remade-With-Rust/rusty_esp_audio", default-features = false, features = ["std"] }
-rusty_esp_audio-esp = { git = "https://github.com/Remade-With-Rust/rusty_esp_audio", default-features = false, features = ["esp-idf"] }
+rusty_esp_core = { version = "0.1", default-features = false, features = ["std"] }
+rusty_esp_image-core = { version = "0.1", default-features = false, features = ["std"] }
+rusty_esp_image-esp = { version = "0.1", default-features = false, features = ["esp-idf"] }
+rusty_esp_audio-core = { version = "0.1", default-features = false, features = ["std"] }
+rusty_esp_audio-esp = { version = "0.1", default-features = false, features = ["esp-idf"] }
 
 [build-dependencies]
 embuild = "0.33"
