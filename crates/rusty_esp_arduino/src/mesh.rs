@@ -211,11 +211,10 @@ struct LatestFrames {
 
 impl MediaSource for LatestFrames {
     fn next_packet(&mut self) -> Option<(PacketHeader, Vec<u8>)> {
-        let shared = Arc::clone(&self.shared);
         let ch = match self.which {
-            Which::Video => &shared.video,
-            Which::Audio => &shared.audio,
-            Which::Telemetry => &shared.telemetry,
+            Which::Video => &self.shared.video,
+            Which::Audio => &self.shared.audio,
+            Which::Telemetry => &self.shared.telemetry,
         };
         let mut g = ch.slot.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
