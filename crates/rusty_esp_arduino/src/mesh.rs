@@ -19,7 +19,7 @@ pub use rusty_esp_iroh_core::ota::OtaSink;
 use rusty_esp_iroh_host::mjpeg::CODEC_MJPEG;
 use rusty_esp_iroh_host::{Extras, MediaSource, Node, NodeConfig, NodeIdentity};
 
-use crate::board::{self, Jpeg, Pcm};
+use crate::board::{self, Jpeg, Pcm, refill};
 use crate::error::{Error, Result, record};
 use crate::identity::{self, DynKv, DynRng};
 
@@ -119,7 +119,7 @@ impl Config {
 /// The latest frame of one codec, and how many have been pushed.
 struct Slot {
     seq: u32,
-    frame: Option<(u64, Arc<Vec<u8>>)>,
+    frame: Option<(u64, Vec<u8>)>,
     closed: bool,
 }
 
@@ -145,7 +145,13 @@ impl Channel {
     fn push(&self, timestamp_us: u64, bytes: &[u8]) {
         let mut g = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         g.seq = g.seq.wrapping_add(1);
-        g.frame = Some((timestamp_us, Arc::new(bytes.to_vec())));
+        match &mut g.frame {
+            Some((at, held)) => {
+                *at = timestamp_us;
+                refill(held, bytes);
+            }
+            empty => *empty = Some((timestamp_us, bytes.to_vec())),
+        }
         self.cv.notify_all();
     }
 
@@ -228,7 +234,7 @@ impl MediaSource for LatestFrames {
                     len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
                 };
                 self.out_seq = self.out_seq.wrapping_add(1);
-                return Some((header, bytes.to_vec()));
+                return Some((header, bytes.clone()));
             }
             g = ch
                 .cv
