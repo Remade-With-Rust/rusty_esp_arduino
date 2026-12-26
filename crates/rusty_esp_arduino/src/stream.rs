@@ -380,11 +380,14 @@ fn read_head(
     started: Instant,
 ) -> (usize, bool) {
     while n < head.len() {
+        let seen = n;
         match conn.read(&mut head[n..]) {
             Ok(0) | Err(_) => return (n, false),
             Ok(k) => n += k,
         }
-        if http::head_complete(&head[..n]) {
+        // The blank line is looked for once: in what this read brought and
+        // the three bytes before it, not in the whole head every time.
+        if http::head_complete_from(&head[..n], seen) {
             return (n, false);
         }
         // The timeout is for the head, not for each read of it: a client
