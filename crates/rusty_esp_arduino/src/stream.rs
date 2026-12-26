@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use rusty_esp_core::error::{Error as CoreError, Result as CoreResult};
 use rusty_esp_core::media::{Codec, MediaPacket};
 use rusty_esp_video_core::http::{self, Path, Request, StatusQuery};
+use rusty_esp_video_core::sink::PacketSink;
 use rusty_esp_video_core::source::PacketSource;
 use rusty_esp_video_esp::net::{
     Accepted, MAX_REQUEST_BYTES, MjpegHttpServer, ServeStats, StatusHandler, StreamConn, TcpSink,
@@ -62,6 +63,9 @@ const STATUS_STACK: usize = if cfg!(debug_assertions) {
 /// connection up: one thread answers every hub, so a client that connects
 /// and says nothing must not hold the next one for long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Room for a status response, head and body; a longer one grows.
+const REPLY_BYTES: usize = 1024;
 
 /// The request heads [`listen_status`] expects; a longer one, up to
 /// [`MAX_REQUEST_BYTES`], costs a second buffer.
@@ -370,6 +374,18 @@ fn listen_status_inner(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// A response put together before it is sent: `http` writes one in eight
+/// pieces, and on a socket with `TCP_NODELAY` each is a system call and a
+/// segment of its own.
+struct Reply(Vec<u8>);
+
+impl PacketSink for Reply {
+    fn write(&mut self, bytes: &[u8]) -> CoreResult<()> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
 /// Read into `head`, where an incomplete request of `n` bytes already is,
 /// until the request is complete, the client stops or its time is up. How
 /// many bytes there are, and whether room is all that was missing.
@@ -407,6 +423,7 @@ fn answer_status(conn: TcpStream, handler: &StatusHandler) {
     let _ = conn.set_read_timeout(Some(REQUEST_TIMEOUT));
     let started = Instant::now();
     let mut sink = TcpSink(conn);
+    let mut reply = Reply(Vec::with_capacity(REPLY_BYTES));
     // A hub's poll is one to two hundred bytes: it gets a buffer of its own
     // size to clear, and the full one is made only for a head that outgrows
     // it.
@@ -422,11 +439,11 @@ fn answer_status(conn: TcpStream, handler: &StatusHandler) {
         &short[..n]
     };
     let _ = match http::parse_request(head, None) {
-        None => http::write_status(&mut sink, http::Status::BadRequest),
+        None => http::write_status(&mut reply, http::Status::BadRequest),
         Some(Request::Get {
             path: Path::Status(StatusQuery::Invalid),
             ..
-        }) => http::write_status(&mut sink, http::Status::BadRequest),
+        }) => http::write_status(&mut reply, http::Status::BadRequest),
         Some(Request::Get {
             path: Path::Status(query),
             ..
@@ -435,13 +452,14 @@ fn answer_status(conn: TcpStream, handler: &StatusHandler) {
                 StatusQuery::Nonce(n) => Some(n),
                 _ => None,
             };
-            http::write_json(&mut sink, 200, handler(nonce).as_bytes())
+            http::write_json(&mut reply, 200, handler(nonce).as_bytes())
         }
-        Some(Request::Get { .. }) => http::write_status(&mut sink, http::Status::NotFound),
+        Some(Request::Get { .. }) => http::write_status(&mut reply, http::Status::NotFound),
         Some(Request::Put { .. } | Request::Post { .. } | Request::Other) => {
-            http::write_status(&mut sink, http::Status::MethodNotAllowed)
+            http::write_status(&mut reply, http::Status::MethodNotAllowed)
         }
     };
+    let _ = sink.write(&reply.0);
 }
 
 /// Where [`listen`] is serving, once it is.
