@@ -63,6 +63,10 @@ const STATUS_STACK: usize = if cfg!(debug_assertions) {
 /// and says nothing must not hold the next one for long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The request heads [`listen_status`] expects; a longer one, up to
+/// [`MAX_REQUEST_BYTES`], costs a second buffer.
+const SHORT_REQUEST: usize = 256;
+
 /// What the HTTP server has served.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HttpStats {
@@ -366,31 +370,55 @@ fn listen_status_inner(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Read into `head`, where an incomplete request of `n` bytes already is,
+/// until the request is complete, the client stops or its time is up. How
+/// many bytes there are, and whether room is all that was missing.
+fn read_head(
+    conn: &mut TcpStream,
+    head: &mut [u8],
+    mut n: usize,
+    started: Instant,
+) -> (usize, bool) {
+    while n < head.len() {
+        match conn.read(&mut head[n..]) {
+            Ok(0) | Err(_) => return (n, false),
+            Ok(k) => n += k,
+        }
+        if http::head_complete(&head[..n]) {
+            return (n, false);
+        }
+        // The timeout is for the head, not for each read of it: a client
+        // that sends a byte a second would otherwise keep the one thread
+        // that answers every hub for as long as the buffer has room.
+        let left = REQUEST_TIMEOUT.saturating_sub(started.elapsed());
+        if left.is_zero() || conn.set_read_timeout(Some(left)).is_err() {
+            return (n, false);
+        }
+    }
+    (n, true)
+}
+
 /// One request on a status-only server, answered and closed.
 fn answer_status(conn: TcpStream, handler: &StatusHandler) {
     let _ = conn.set_nodelay(true);
     let _ = conn.set_read_timeout(Some(REQUEST_TIMEOUT));
     let started = Instant::now();
     let mut sink = TcpSink(conn);
-    let mut head = [0u8; MAX_REQUEST_BYTES];
-    let mut n = 0;
-    while n < head.len() {
-        match sink.0.read(&mut head[n..]) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => n += k,
-        }
-        if http::head_complete(&head[..n]) {
-            break;
-        }
-        // The timeout is for the head, not for each read of it: a client
-        // that sends a byte a second would otherwise keep the one thread
-        // that answers every hub for as long as the buffer has room.
-        let left = REQUEST_TIMEOUT.saturating_sub(started.elapsed());
-        if left.is_zero() || sink.0.set_read_timeout(Some(left)).is_err() {
-            break;
-        }
-    }
-    let _ = match http::parse_request(&head[..n], None) {
+    // A hub's poll is one to two hundred bytes: it gets a buffer of its own
+    // size to clear, and the full one is made only for a head that outgrows
+    // it.
+    let mut short = [0u8; SHORT_REQUEST];
+    let mut full;
+    let (n, more) = read_head(&mut sink.0, &mut short, 0, started);
+    let head = if more {
+        full = [0u8; MAX_REQUEST_BYTES];
+        full[..n].copy_from_slice(&short);
+        let (n, _) = read_head(&mut sink.0, &mut full, n, started);
+        &full[..n]
+    } else {
+        &short[..n]
+    };
+    let _ = match http::parse_request(head, None) {
         None => http::write_status(&mut sink, http::Status::BadRequest),
         Some(Request::Get {
             path: Path::Status(StatusQuery::Invalid),
