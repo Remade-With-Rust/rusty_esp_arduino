@@ -548,7 +548,10 @@ fn load_wav(path: &Path) -> Result<(PcmFormat, Vec<u8>)> {
     let end = data_at
         .saturating_add(header.data_len as usize)
         .min(bytes.len());
-    let data = bytes.get(data_at..end).unwrap_or(&[]).to_vec();
+    let mut data = bytes.get(data_at..end).unwrap_or(&[]).to_vec();
+    // The file is played in a loop, so a partial frame at its end would shift
+    // every sample of the next pass.
+    data.truncate(data.len() - data.len() % format.frame_bytes());
     if data.is_empty() {
         return Err(Error::Io(format!("{}: no PCM data", path.display())));
     }
@@ -953,6 +956,55 @@ mod tests {
         assert_eq!(block.bytes.len(), 480, "30 ms at 8 kHz mono i16");
         assert_eq!(&block.bytes[..200], &data[..], "then it wraps");
         assert_eq!(&block.bytes[200..400], &data[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recording cut off mid-frame (a full card, a killed recorder) loops
+    /// on whole frames: a stray byte at its end used to shift every sample
+    /// after the first pass, and a stray sample swapped left and right.
+    #[test]
+    fn a_wav_cut_off_mid_frame_loops_on_whole_frames() {
+        let dir = std::env::temp_dir().join(format!("janus-arduino-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cut.wav");
+        let format = PcmFormat::new(8000, 2, SampleFormat::I16).unwrap();
+        let data: Vec<u8> = (0..50i16)
+            .flat_map(|i| [i, -i])
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        for cut in 0..4 {
+            let kept = &data[..data.len() - cut];
+            // the header still promises all of it
+            let header = WavHeader::pcm(format, data.len() as u32);
+            let mut file = vec![0u8; 64];
+            let n = header.write(&mut file).unwrap();
+            file.truncate(n);
+            file.extend_from_slice(kept);
+            std::fs::write(&path, &file).unwrap();
+            let mut board = HostBoard::new()
+                .with_microphone(Microphone::Wav(path.clone()))
+                .unpaced();
+            board.mic_begin(&mic::Config::pcm16_16k()).unwrap();
+            let whole = &kept[..kept.len() / 4 * 4];
+            let mut expect = whole.iter().copied().cycle();
+            for _ in 0..3 {
+                let block = board.mic_read().unwrap().unwrap();
+                assert_eq!(block.bytes.len(), 640);
+                let want: Vec<u8> = expect.by_ref().take(640).collect();
+                assert_eq!(block.bytes, want, "{cut} bytes short");
+            }
+        }
+        // less than one frame is no audio
+        std::fs::write(&path, {
+            let mut file = vec![0u8; 64];
+            let n = WavHeader::pcm(format, 3).write(&mut file).unwrap();
+            file.truncate(n);
+            file.extend_from_slice(&data[..3]);
+            file
+        })
+        .unwrap();
+        let mut board = HostBoard::new().with_microphone(Microphone::Wav(path));
+        assert!(board.mic_begin(&mic::Config::pcm16_16k()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
