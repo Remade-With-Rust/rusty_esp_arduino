@@ -8,7 +8,7 @@
 //! same store, and is the same `did:mata`.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -185,6 +185,9 @@ struct Shared {
     /// the owner pin changes and taken by `service()` on the sketch's thread,
     /// so the board is only ever touched from one thread.
     readvertise: Mutex<Option<Vec<(String, String)>>>,
+    /// Set after `readvertise` is filled and cleared before it is taken:
+    /// `service()` runs every pass and there is a record once an adoption.
+    readvertise_due: AtomicBool,
     /// Whether the node was adopted at the last poll, to notice the change.
     adopted_seen: AtomicU32,
     /// The firmware string of an update the node accepted into the boot
@@ -391,6 +394,7 @@ fn try_begin(config: Config) -> Result<()> {
         node_send_errors: AtomicU32::new(0),
         node_subscribers: AtomicU32::new(0),
         readvertise: Mutex::new(None),
+        readvertise_due: AtomicBool::new(false),
         adopted_seen: AtomicU32::new(0),
         last_ota: Mutex::new(None),
     });
@@ -554,6 +558,9 @@ fn try_begin(config: Config) -> Result<()> {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) =
                             Some(node.sidecar_txt(&ips_for_txt));
+                        counter_shared
+                            .readvertise_due
+                            .store(true, Ordering::Release);
                     }
                     // An accepted update: the node has written and verified
                     // it and told the owner so. The sketch reads this and
@@ -691,7 +698,40 @@ pub fn push_telemetry(reading: &[u8]) -> bool {
 /// thread, is the one that publishes it -- one thread owns the board.
 #[must_use]
 pub fn service() -> Stats {
-    let pending: Option<Vec<(String, String)>> = with_state(|s| {
+    let Some((due, stats)) = with_state(|s| {
+        let due = s.shared.readvertise_due.load(Ordering::Acquire);
+        let stats = Stats {
+            subscribers: s.shared.subscribers.load(Ordering::Relaxed),
+            frames: u64::from(s.shared.frames.load(Ordering::Relaxed)),
+            blocks: u64::from(s.shared.blocks.load(Ordering::Relaxed)),
+            readings: u64::from(s.shared.readings.load(Ordering::Relaxed)),
+            sent: s.shared.node_sent.load(Ordering::Relaxed),
+            send_errors: s.shared.node_send_errors.load(Ordering::Relaxed),
+            node_subscribers: s.shared.node_subscribers.load(Ordering::Relaxed),
+        };
+        (due, stats)
+    }) else {
+        return Stats {
+            subscribers: 0,
+            frames: 0,
+            blocks: 0,
+            readings: 0,
+            sent: 0,
+            send_errors: 0,
+            node_subscribers: 0,
+        };
+    };
+    if due {
+        readvertise();
+    }
+    stats
+}
+
+/// Hand the board the TXT record the node left for it.
+#[cold]
+fn readvertise() {
+    let pending = with_state(|s| {
+        s.shared.readvertise_due.store(false, Ordering::Relaxed);
         s.shared
             .readvertise
             .lock()
@@ -706,24 +746,6 @@ pub fn service() -> Stats {
             record(Error::Io(format!("mesh: advertise_txt: {e:?}")));
         }
     }
-    with_state(|s| Stats {
-        subscribers: s.shared.subscribers.load(Ordering::Relaxed),
-        frames: u64::from(s.shared.frames.load(Ordering::Relaxed)),
-        blocks: u64::from(s.shared.blocks.load(Ordering::Relaxed)),
-        readings: u64::from(s.shared.readings.load(Ordering::Relaxed)),
-        sent: s.shared.node_sent.load(Ordering::Relaxed),
-        send_errors: s.shared.node_send_errors.load(Ordering::Relaxed),
-        node_subscribers: s.shared.node_subscribers.load(Ordering::Relaxed),
-    })
-    .unwrap_or(Stats {
-        subscribers: 0,
-        frames: 0,
-        blocks: 0,
-        readings: 0,
-        sent: 0,
-        send_errors: 0,
-        node_subscribers: 0,
-    })
 }
 
 /// The node's DID (the device's, from `identity`).
