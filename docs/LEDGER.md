@@ -104,3 +104,69 @@ Not run: a chip. The generated firmware's `EspBoard` (from `espino make`)
 implements `take_kv` over `EspNvsKv::open_unchecked` and `take_rng` over
 `EspRng::after_radio_start`; its first DID line on a serial port is the
 board's row.
+
+## Fewer instructions for the same bytes; two bugs (host counts, 2026-12-26)
+
+Counted, not timed, and nothing flashed. The bench runs this crate's own entry
+points and the shipping `loop_once` (`examples/cam_mic.rs`) on a board made of
+buffers. rv32imac: an exact instruction counter over a `std` with scripted
+sockets and a virtual clock; x86-64: callgrind over the counted region. Frames,
+responses, packets and counters are hashed on every run and no hash moved.
+
+| path (rv32imac, `opt-level = "s"`, as the S3 sketch is built) | before | after | |
+|---|---|---|---|
+| the shipping loop, 160 passes | 3,015,301 | 2,969,447 | -1.52 % |
+| two `/stream` viewers and RTP, 100 frames | 3,510,197 | 3,491,903 | -0.52 % |
+| mesh node: camera, microphone, four subscribers | 2,685,778 | 2,635,630 | -1.87 % |
+| mesh sensor node: blocks and telemetry | 1,152,611 | 1,042,994 | -9.51 % |
+| a polling loop, one call in 16 due | 1,132,557 | 996,191 | -12.04 % |
+| `/v1/status`: 20 polls and a page | 348,767 | 331,153 | -5.05 % |
+| `/v1/status`: over-long and dripped requests | 135,365 | 99,016 | -26.85 % |
+
+70-93 % of the frame-carrying rows is the copy of the frame itself, which
+stays. At opt-level 3 and "z" every row falls too (sensor -11.8 % and -15.0 %).
+Allocations: the shipping loop 481 -> 325, the sensor node 2,300 -> 1,102.
+Status responses: 164 -> 21 sends for the same bytes; put together in a buffer
+first, which costs 8,830 instructions here and is saved in the network stack.
+
+| laptop board (x86-64, opt-level 3) | before | after | |
+|---|---|---|---|
+| tone microphone, 30 blocks | 1,315,689 | 1,246,219 | -5.3 % |
+| pattern camera, 480 QVGA frames | 4,239,753,581 | 2,120,489,140 | -50.0 % |
+
+The pattern repeats every `height` frames and its encoded frames are kept (at
+most 16 MB). A laptop reading of the camera past that point is a copy, not a
+JPEG encode.
+
+Bugs, the first two with a test seen failing without the fix, the third with a
+check in the weekly job:
+
+- `listen_status`: a client that sent a byte now and then held the one thread
+  that answers every hub (9.9 s in the test). The timeout is for the head now.
+- The laptop's WAV microphone looped a file cut off mid-frame out of step.
+- The S3 sketch took `rusty_esp_core` from git and, through the facade, from
+  crates.io: two crates, two sets of types. All family crates come from
+  crates.io now, and the weekly job refuses a graph with two.
+
+Tried and taken out (rv32imac "s" unless said):
+
+| idea | count |
+|---|---|
+| `mesh::service` with one state lock and the TXT record still moved out | +1,280 (idle), +1,000 (sensor) |
+| the viewer's source reads the clock only when it must wait | -2,600 of 3.5 M, 0.07 % |
+| room for the JPEG asked for once | -19,497 of 54.8 M, 0.04 % |
+| the encoder writes into a frame already there | -0.8 %, but -0.005 % on x86-64 at 3 and worse on rv32 at 3 |
+
+Not done, for the owner: `stream::push_jpeg` and the mesh pushes copy every
+frame even when nobody is listening. Skipping that copy would be the largest
+saving left, but a viewer or subscriber that joins gets the last frame pushed
+at once, and would then wait for the next.
+
+| gate | result |
+|---|---|
+| `cargo test --workspace` | 49 passed, 0 failed |
+| `cargo test -p rusty_esp_arduino --features mesh` | 51 passed, 0 failed |
+| `cargo clippy --workspace --all-targets -- -D warnings`, and with `mesh` | clean |
+| `cargo fmt --all --check`; `cargo metadata` without the lock | clean |
+| `cargo deny check` | bans, licenses, sources ok; **advisories fail** on the lock as it was: `tokio`, `crypto-bigint` and `serde_json` need an update |
+| S3 sketch firmware, `cargo build --release` | links for `xtensa-esp32s3-espidf`, ESP-IDF 5.5, ELF 1,638,348 B; not flashed |
