@@ -338,11 +338,62 @@ enum CamState {
         width: u16,
         height: u16,
         quality: u8,
+        /// The frames so far, for the time the pattern comes round again.
+        cycle: Cycle,
     },
     Dir {
         frames: Vec<(Vec<u8>, u16, u16)>,
         next: usize,
     },
+}
+
+/// The most bytes of encoded frames the pattern camera keeps, on a laptop. A
+/// pass of the pattern is as many frames as the picture has lines.
+const CYCLE_BYTES: usize = 16 << 20;
+
+/// The pattern's encoded frames. The marker moves down one line a frame and
+/// starts again at the top, so frame `n` and frame `n + height` are the same
+/// picture and, from the same encoder, the same bytes: after one pass there
+/// is nothing left to draw or to encode.
+struct Cycle {
+    frames: Vec<Vec<u8>>,
+    /// Frames in one pass; 0 once a pass turned out too big to keep.
+    period: usize,
+    bytes: usize,
+    next: usize,
+}
+
+impl Cycle {
+    fn of(period: usize) -> Self {
+        Cycle {
+            frames: Vec::new(),
+            period,
+            bytes: 0,
+            next: 0,
+        }
+    }
+
+    /// The next frame, once a whole pass is held.
+    fn replay(&mut self) -> Option<Vec<u8>> {
+        if self.period == 0 || self.frames.len() < self.period {
+            return None;
+        }
+        let frame = self.frames.get(self.next)?.clone();
+        self.next = (self.next + 1) % self.period;
+        Some(frame)
+    }
+
+    fn keep(&mut self, frame: &[u8]) {
+        if self.period == 0 {
+            return;
+        }
+        self.bytes += frame.len();
+        if self.bytes > CYCLE_BYTES {
+            *self = Cycle::of(0);
+        } else {
+            self.frames.push(frame.to_vec());
+        }
+    }
 }
 
 struct CamRun {
@@ -360,12 +411,22 @@ impl CamRun {
                 width,
                 height,
                 quality,
+                cycle,
             } => {
+                if let Some(bytes) = cycle.replay() {
+                    return Ok(Jpeg {
+                        bytes,
+                        width: *width,
+                        height: *height,
+                        timestamp,
+                    });
+                }
                 pattern.grab(rgb)?;
                 let mut jpeg = Vec::new();
                 let enc = rusty_jpeg::encode::Encoder::new(&mut jpeg, *quality);
                 enc.encode(rgb, *width, *height, rusty_jpeg::encode::ColorType::Rgb)
                     .map_err(|_| CoreError::Hardware)?;
+                cycle.keep(&jpeg);
                 Ok(Jpeg {
                     bytes: jpeg,
                     width: *width,
@@ -593,6 +654,7 @@ impl Board for HostBoard {
                     width,
                     height,
                     quality: config.quality.clamp(1, 100),
+                    cycle: Cycle::of(usize::from(height)),
                 }
             }
             Camera::JpegDir(dir) => CamState::Dir {
@@ -870,6 +932,56 @@ mod tests {
         assert_eq!((frame.width, frame.height), (320, 240));
         assert_eq!(jpeg_size(&frame.bytes), Some((320, 240)));
         assert!(frame.bytes.len() > 1000 && frame.bytes.len() < 100_000);
+    }
+
+    /// The pattern frames of a camera, and the same frames all drawn and
+    /// encoded, which is how the camera made them.
+    fn pattern_frames(config: &cam::Config, frames: u32) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut board = HostBoard::new().unpaced();
+        board.cam_begin(config).unwrap();
+        let g = Geometry::new(config.width, config.height, PixelFormat::Rgb888).unwrap();
+        let mut pattern = TestPattern::new(g, config.fps).unwrap();
+        let mut rgb = vec![0u8; g.byte_len().unwrap()];
+        let (w, h) = (config.width as u16, config.height as u16);
+        (0..frames)
+            .map(|_| {
+                let frame = board.cam_grab().unwrap().unwrap();
+                assert_eq!((frame.width, frame.height), (w, h));
+                let mut pushed = Vec::new();
+                pattern.grab(&mut rgb).unwrap();
+                rusty_jpeg::encode::Encoder::new(&mut pushed, config.quality)
+                    .encode(&rgb, w, h, rusty_jpeg::encode::ColorType::Rgb)
+                    .unwrap();
+                (frame.bytes, pushed)
+            })
+            .unzip()
+    }
+
+    #[test]
+    fn a_pattern_that_comes_round_is_the_encoded_one_byte_for_byte() {
+        let config = cam::Config {
+            width: 32,
+            height: 24,
+            fps: 1000,
+            quality: 80,
+        };
+        // two and a half passes of the marker
+        let (frames, encoded) = pattern_frames(&config, 60);
+        assert!(frames == encoded);
+        assert!(frames[0] != frames[1] && frames[1] == frames[25]);
+    }
+
+    #[test]
+    fn a_cycle_too_big_to_keep_is_dropped_once() {
+        let mut cycle = Cycle::of(3);
+        cycle.keep(&[1]);
+        assert!(cycle.replay().is_none());
+        cycle.keep(&vec![2; CYCLE_BYTES]);
+        assert!(cycle.frames.is_empty());
+        for _ in 0..4 {
+            cycle.keep(&[3]);
+            assert!(cycle.replay().is_none());
+        }
     }
 
     #[test]
