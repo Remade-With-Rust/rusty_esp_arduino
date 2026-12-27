@@ -386,6 +386,14 @@ impl PacketSink for Reply {
     }
 }
 
+/// What is left of [`REQUEST_TIMEOUT`] after `elapsed`, if a socket can wait
+/// that long: ESP-IDF's lwIP keeps a receive timeout in whole milliseconds,
+/// rounded down, and to it 0 ms is no timeout at all. Less than one is over.
+fn time_left(elapsed: Duration) -> Option<Duration> {
+    let left = REQUEST_TIMEOUT.saturating_sub(elapsed);
+    (left >= Duration::from_millis(1)).then_some(left)
+}
+
 /// Read into `head`, where an incomplete request of `n` bytes already is,
 /// until the request is complete, the client stops or its time is up. How
 /// many bytes there are, and whether room is all that was missing.
@@ -409,8 +417,10 @@ fn read_head(
         // The timeout is for the head, not for each read of it: a client
         // that sends a byte a second would otherwise keep the one thread
         // that answers every hub for as long as the buffer has room.
-        let left = REQUEST_TIMEOUT.saturating_sub(started.elapsed());
-        if left.is_zero() || conn.set_read_timeout(Some(left)).is_err() {
+        let Some(left) = time_left(started.elapsed()) else {
+            return (n, false);
+        };
+        if conn.set_read_timeout(Some(left)).is_err() {
             return (n, false);
         }
     }
@@ -547,4 +557,39 @@ pub fn stop_senders() {
     let mut st = state();
     st.rtp = None;
     st.pcm = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What ESP-IDF 5.5's lwIP makes of a `timeval` (`sockets.c`,
+    /// `LWIP_SO_SNDRCVTIMEO_GET_MS`), from what Rust's `std` puts in it.
+    fn lwip_ms(d: Duration) -> u64 {
+        d.as_secs() * 1000 + u64::from(d.subsec_micros()) / 1000
+    }
+
+    #[test]
+    fn a_head_timeout_is_never_the_one_that_waits_for_ever() {
+        let end = REQUEST_TIMEOUT.as_nanos() as u64;
+        let near = (0..3_000_000).step_by(997).map(|n| end - n);
+        for nanos in near.chain([
+            0,
+            1,
+            end / 2,
+            end - 1_000_000,
+            end - 999_999,
+            end + 1,
+            u64::MAX,
+        ]) {
+            let elapsed = Duration::from_nanos(nanos);
+            match time_left(elapsed) {
+                Some(left) => {
+                    assert!(lwip_ms(left) >= 1, "{elapsed:?} leaves {left:?}");
+                    assert_eq!(left, REQUEST_TIMEOUT - elapsed);
+                }
+                None => assert!(nanos > end - 1_000_000, "{elapsed:?} is not over"),
+            }
+        }
+    }
 }
