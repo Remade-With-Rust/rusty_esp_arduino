@@ -99,18 +99,27 @@ pub struct Stats {
     pub http: HttpStats,
 }
 
+/// The latest frame, how many there have been, and how many streams wait for
+/// the next.
+#[derive(Default)]
+struct Latest {
+    seq: u64,
+    waiting: u32,
+    frame: Option<Jpeg>,
+}
+
 /// The latest frame, shared between `push_jpeg` and every open `/stream`.
 #[derive(Default)]
 struct Slot {
-    frame: Mutex<(u64, Option<Jpeg>)>,
+    latest: Mutex<Latest>,
     fresh: Condvar,
 }
 
 impl Slot {
     fn publish(&self, frame: &Jpeg) {
-        let mut guard = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.0 += 1;
-        match &mut guard.1 {
+        let mut guard = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.seq += 1;
+        match &mut guard.frame {
             Some(held) => {
                 refill(&mut held.bytes, &frame.bytes);
                 (held.width, held.height) = (frame.width, frame.height);
@@ -118,7 +127,12 @@ impl Slot {
             }
             empty => *empty = Some(frame.clone()),
         }
-        self.fresh.notify_all();
+        // Counted under the lock a waiter sleeps on, so none is missed; most
+        // frames find nobody waiting, and ESP-IDF's broadcast takes a lock of
+        // its own to learn that.
+        if guard.waiting > 0 {
+            self.fresh.notify_all();
+        }
     }
 }
 
@@ -132,24 +146,26 @@ impl PacketSource for SlotSource {
     fn next_packet<'b>(&mut self, scratch: &'b mut [u8]) -> CoreResult<MediaPacket<'b>> {
         let mut guard = self
             .slot
-            .frame
+            .latest
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let started = std::time::Instant::now();
-        while guard.0 == self.last || guard.1.is_none() {
+        while guard.seq == self.last || guard.frame.is_none() {
             if started.elapsed() >= STREAM_STALL {
                 // ends this connection; the server accepts the next
                 return Err(CoreError::Timeout);
             }
+            guard.waiting += 1;
             guard = self
                 .slot
                 .fresh
                 .wait_timeout(guard, Duration::from_millis(250))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            guard.waiting -= 1;
         }
-        self.last = guard.0;
-        let frame = guard.1.as_ref().ok_or(CoreError::Hardware)?;
+        self.last = guard.seq;
+        let frame = guard.frame.as_ref().ok_or(CoreError::Hardware)?;
         let n = frame.bytes.len();
         if scratch.len() < n {
             return Err(CoreError::BufferTooSmall { needed: n });
@@ -567,6 +583,47 @@ mod tests {
     /// `LWIP_SO_SNDRCVTIMEO_GET_MS`), from what Rust's `std` puts in it.
     fn lwip_ms(d: Duration) -> u64 {
         d.as_secs() * 1000 + u64::from(d.subsec_micros()) / 1000
+    }
+
+    /// A frame at a time, each pushed only once every reader has the one
+    /// before: a reader that is not told wakes 250 ms late, on its own.
+    #[test]
+    fn every_waiting_stream_is_told_of_a_frame() {
+        const ROUNDS: u64 = 300;
+        let slot = Arc::new(Slot::default());
+        let (took, taken) = mpsc::channel();
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (slot, took) = (Arc::clone(&slot), took.clone());
+                thread::spawn(move || {
+                    let mut source = SlotSource { slot, last: 0 };
+                    let mut scratch = [0u8; 8];
+                    for round in 0..ROUNDS {
+                        let packet = source.next_packet(&mut scratch).unwrap();
+                        assert_eq!(packet.data, round.to_le_bytes());
+                        took.send(()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        for round in 0..ROUNDS {
+            slot.publish(&Jpeg {
+                bytes: round.to_le_bytes().to_vec(),
+                width: 1,
+                height: 1,
+                timestamp: rusty_esp_core::time::Micros(round),
+            });
+            for _ in 0..3 {
+                taken.recv().unwrap();
+            }
+        }
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(slot.latest.lock().unwrap().waiting, 0);
+        let spent = started.elapsed();
+        assert!(spent < Duration::from_millis(250) * 40, "{spent:?}");
     }
 
     #[test]

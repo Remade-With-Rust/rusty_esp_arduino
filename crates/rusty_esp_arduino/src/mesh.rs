@@ -9,7 +9,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -119,6 +119,8 @@ impl Config {
 /// The latest frame of one codec, and how many have been pushed.
 struct Slot {
     seq: u32,
+    /// Subscribers asleep until the next frame.
+    waiting: u32,
     frame: Option<(u64, Vec<u8>)>,
     closed: bool,
 }
@@ -135,6 +137,7 @@ impl Channel {
             codec,
             slot: Mutex::new(Slot {
                 seq: 0,
+                waiting: 0,
                 frame: None,
                 closed: false,
             }),
@@ -152,7 +155,22 @@ impl Channel {
             }
             empty => *empty = Some((timestamp_us, bytes.to_vec())),
         }
-        self.cv.notify_all();
+        // Counted under the lock a waiter sleeps on, so none is missed.
+        if g.waiting > 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    /// Sleep until a push, a close or a second has passed.
+    fn wait<'a>(&'a self, mut g: MutexGuard<'a, Slot>) -> MutexGuard<'a, Slot> {
+        g.waiting += 1;
+        let mut g = self
+            .cv
+            .wait_timeout(g, Duration::from_secs(1))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        g.waiting -= 1;
+        g
     }
 
     fn close(&self) {
@@ -203,8 +221,9 @@ enum Which {
     Telemetry,
 }
 
-/// One subscriber's view of a channel: every frame pushed after it joined,
-/// the newest when it fell behind, never a duplicate.
+/// One subscriber's view of a channel: the frame that was newest when it
+/// joined, if there was one, then every frame pushed after, the newest when
+/// it fell behind, never a duplicate.
 struct LatestFrames {
     shared: Arc<Shared>,
     which: Which,
@@ -238,11 +257,7 @@ impl MediaSource for LatestFrames {
                 self.out_seq = self.out_seq.wrapping_add(1);
                 return Some((header, bytes.clone()));
             }
-            g = ch
-                .cv
-                .wait_timeout(g, Duration::from_secs(1))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            g = ch.wait(g);
         }
     }
 
@@ -807,5 +822,55 @@ pub fn end() {
         if let Some(t) = s.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Each frame is pushed only once every reader has the one before: a
+    /// reader that is not told wakes a second late, on its own.
+    #[test]
+    fn every_waiting_subscriber_is_told_of_a_push_and_of_the_end() {
+        const ROUNDS: u32 = 300;
+        let channel = Arc::new(Channel::new(CODEC_PCM));
+        let (took, taken) = mpsc::channel();
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (channel, took) = (Arc::clone(&channel), took.clone());
+                thread::spawn(move || {
+                    let mut seen = 0;
+                    let mut g = channel.slot.lock().unwrap();
+                    while !g.closed {
+                        if g.seq == seen {
+                            g = channel.wait(g);
+                            continue;
+                        }
+                        seen = g.seq;
+                        assert_eq!(
+                            g.frame,
+                            Some((u64::from(seen), seen.to_le_bytes().to_vec()))
+                        );
+                        took.send(()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        for round in 1..=ROUNDS {
+            channel.push(u64::from(round), &round.to_le_bytes());
+            for _ in 0..3 {
+                taken.recv().unwrap();
+            }
+        }
+        channel.close();
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(channel.slot.lock().unwrap().waiting, 0);
+        let spent = started.elapsed();
+        assert!(spent < Duration::from_secs(20), "{spent:?}");
     }
 }
