@@ -38,6 +38,10 @@ fn pushed_frames_reach_a_subscriber_under_the_device_did() {
         last_error()
     );
     assert!(!mesh::push_media(&frame(0)));
+    assert_eq!(
+        last_error(),
+        Some(rusty_esp_arduino::Error::NotBegun("mesh"))
+    );
 
     // The maker the device trusts for updates: a deterministic bench key,
     // named at `identity::begin` the way a provisioned `maker` is.

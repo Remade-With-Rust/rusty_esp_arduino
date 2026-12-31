@@ -644,7 +644,10 @@ fn try_begin(config: Config) -> Result<()> {
 /// `identity::begin`, or when the endpoint cannot bind.
 pub fn begin(config: Config) -> bool {
     match try_begin(config) {
-        Ok(()) => true,
+        Ok(()) => {
+            crate::error::clear();
+            true
+        }
         Err(e) => {
             record(e);
             false
@@ -662,30 +665,20 @@ fn with_state<R>(f: impl FnOnce(&State) -> R) -> Option<R> {
 /// Offer `frame` to every media subscriber (the newest frame wins when a
 /// subscriber is slower than the camera). `false` before `begin`.
 pub fn push_media(frame: &Jpeg) -> bool {
-    match with_state(|s| {
+    let offered = with_state(|s| {
         s.shared.video.push(frame.timestamp.0, &frame.bytes);
         s.shared.frames.fetch_add(1, Ordering::Relaxed);
-    }) {
-        Some(()) => true,
-        None => {
-            record(Error::NotBegun("mesh"));
-            false
-        }
-    }
+    });
+    crate::error::ok(offered.ok_or(Error::NotBegun("mesh")))
 }
 
 /// Offer `pcm` to every PCM subscriber. `false` before `begin`.
 pub fn push_media_pcm(pcm: &Pcm) -> bool {
-    match with_state(|s| {
+    let offered = with_state(|s| {
         s.shared.audio.push(pcm.timestamp.0, &pcm.bytes);
         s.shared.blocks.fetch_add(1, Ordering::Relaxed);
-    }) {
-        Some(()) => true,
-        None => {
-            record(Error::NotBegun("mesh"));
-            false
-        }
-    }
+    });
+    crate::error::ok(offered.ok_or(Error::NotBegun("mesh")))
 }
 
 /// Offer `reading` to every telemetry subscriber. The bytes are opaque to
@@ -694,16 +687,11 @@ pub fn push_media_pcm(pcm: &Pcm) -> bool {
 /// a home computer decodes them with. `false` before `begin`.
 pub fn push_telemetry(reading: &[u8]) -> bool {
     let at = crate::sketch::millis().saturating_mul(1000);
-    match with_state(|s| {
+    let offered = with_state(|s| {
         s.shared.telemetry.push(at, reading);
         s.shared.readings.fetch_add(1, Ordering::Relaxed);
-    }) {
-        Some(()) => true,
-        None => {
-            record(Error::NotBegun("mesh"));
-            false
-        }
-    }
+    });
+    crate::error::ok(offered.ok_or(Error::NotBegun("mesh")))
 }
 
 /// Give the node its turn. The node runs on its own thread, so this is the
