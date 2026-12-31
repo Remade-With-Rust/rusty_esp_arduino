@@ -7,7 +7,7 @@ members = ["crates/*"]
 exclude = ["firmware/*"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/rusty_esp_arduino"
@@ -26,21 +26,21 @@ undocumented_unsafe_blocks = "deny"
 # Siblings in the Janus family are consumed BY GIT URL so this repo deploys on
 # its own. Inside the Janus umbrella folder, `.cargo/config.toml` patches the
 # URL to the sibling checkout, so local edits are visible without a push.
-rusty_esp_core = { version = "0.1.5", default-features = false }
-rusty_esp_image-core = { version = "0.1.3", default-features = false }
-rusty_esp_video-core = { version = "0.1.7", default-features = false }
-rusty_esp_video-esp = { version = "0.1.7", default-features = false }
-rusty_esp_audio-core = { version = "0.1.3", default-features = false }
+rusty_esp_core = { version = "0.1.6", default-features = false }
+rusty_esp_image-core = { version = "0.1.4", default-features = false }
+rusty_esp_video-core = { version = "0.1.8", default-features = false }
+rusty_esp_video-esp = { version = "0.1.8", default-features = false }
+rusty_esp_audio-core = { version = "0.1.4", default-features = false }
 # identity::begin (the device key and its DID) and, behind `mesh`, the node.
-rusty_esp_mid-core = { version = "0.1.4", default-features = false }
+rusty_esp_mid-core = { version = "0.1.5", default-features = false }
 # radar::read (the one presence record every presence sensor answers in).
 # 0.2: `rusty_esp_signal-esp` dropped `EspNowLink`'s lifetime when
 # esp-radio beta.1 removed it from the ESP-NOW halves. A breaking change
 # on a 0.x crate bumps the MINOR, and the signal set versions in lockstep,
 # so -core moves with it even though -core itself did not break.
-rusty_esp_signal-core = { version = "0.3.1", default-features = false }
-rusty_esp_iroh-core = { version = "0.1.1", default-features = false }
-rusty_esp_iroh-host = { version = "0.1.1", default-features = false }
+rusty_esp_signal-core = { version = "0.3.2", default-features = false }
+rusty_esp_iroh-core = { version = "0.1.2", default-features = false }
+rusty_esp_iroh-host = { version = "0.1.2", default-features = false }
 
 [profile.release]
 lto = "thin"
