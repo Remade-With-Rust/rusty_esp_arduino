@@ -14,18 +14,19 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusty_esp_core::error::{Error as CoreError, Result as CoreResult};
 use rusty_esp_core::media::{Codec, MediaPacket};
 use rusty_esp_video_core::http::{self, Path, Request, StatusQuery};
+use rusty_esp_video_core::sink::PacketSink;
 use rusty_esp_video_core::source::PacketSource;
 use rusty_esp_video_esp::net::{
     Accepted, MAX_REQUEST_BYTES, MjpegHttpServer, ServeStats, StatusHandler, StreamConn, TcpSink,
 };
 use rusty_esp_video_esp::udp_net::{RawUdpSender, RtpJpegSender, TxStats};
 
-use crate::board::{Jpeg, Pcm};
+use crate::board::{Jpeg, Pcm, refill};
 use crate::error::{self, Error, Result};
 
 /// RTP/JPEG and PCM datagrams are cut to fit this many bytes.
@@ -63,6 +64,13 @@ const STATUS_STACK: usize = if cfg!(debug_assertions) {
 /// and says nothing must not hold the next one for long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Room for a status response, head and body; a longer one grows.
+const REPLY_BYTES: usize = 1024;
+
+/// The request heads [`listen_status`] expects; a longer one, up to
+/// [`MAX_REQUEST_BYTES`], costs a second buffer.
+const SHORT_REQUEST: usize = 256;
+
 /// What the HTTP server has served.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HttpStats {
@@ -91,19 +99,40 @@ pub struct Stats {
     pub http: HttpStats,
 }
 
+/// The latest frame, how many there have been, and how many streams wait for
+/// the next.
+#[derive(Default)]
+struct Latest {
+    seq: u64,
+    waiting: u32,
+    frame: Option<Jpeg>,
+}
+
 /// The latest frame, shared between `push_jpeg` and every open `/stream`.
 #[derive(Default)]
 struct Slot {
-    frame: Mutex<(u64, Option<Jpeg>)>,
+    latest: Mutex<Latest>,
     fresh: Condvar,
 }
 
 impl Slot {
     fn publish(&self, frame: &Jpeg) {
-        let mut guard = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.0 += 1;
-        guard.1 = Some(frame.clone());
-        self.fresh.notify_all();
+        let mut guard = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.seq += 1;
+        match &mut guard.frame {
+            Some(held) => {
+                refill(&mut held.bytes, &frame.bytes);
+                (held.width, held.height) = (frame.width, frame.height);
+                held.timestamp = frame.timestamp;
+            }
+            empty => *empty = Some(frame.clone()),
+        }
+        // Counted under the lock a waiter sleeps on, so none is missed; most
+        // frames find nobody waiting, and ESP-IDF's broadcast takes a lock of
+        // its own to learn that.
+        if guard.waiting > 0 {
+            self.fresh.notify_all();
+        }
     }
 }
 
@@ -117,24 +146,26 @@ impl PacketSource for SlotSource {
     fn next_packet<'b>(&mut self, scratch: &'b mut [u8]) -> CoreResult<MediaPacket<'b>> {
         let mut guard = self
             .slot
-            .frame
+            .latest
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let started = std::time::Instant::now();
-        while guard.0 == self.last || guard.1.is_none() {
+        while guard.seq == self.last || guard.frame.is_none() {
             if started.elapsed() >= STREAM_STALL {
                 // ends this connection; the server accepts the next
                 return Err(CoreError::Timeout);
             }
+            guard.waiting += 1;
             guard = self
                 .slot
                 .fresh
                 .wait_timeout(guard, Duration::from_millis(250))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            guard.waiting -= 1;
         }
-        self.last = guard.0;
-        let frame = guard.1.as_ref().ok_or(CoreError::Hardware)?;
+        self.last = guard.seq;
+        let frame = guard.frame.as_ref().ok_or(CoreError::Hardware)?;
         let n = frame.bytes.len();
         if scratch.len() < n {
             return Err(CoreError::BufferTooSmall { needed: n });
@@ -359,25 +390,86 @@ fn listen_status_inner(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// A response put together before it is sent: `http` writes one in eight
+/// pieces, and on a socket with `TCP_NODELAY` each is a system call and a
+/// segment of its own.
+struct Reply(Vec<u8>);
+
+impl PacketSink for Reply {
+    fn write(&mut self, bytes: &[u8]) -> CoreResult<()> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// What is left of [`REQUEST_TIMEOUT`] after `elapsed`, if a socket can wait
+/// that long: ESP-IDF's lwIP keeps a receive timeout in whole milliseconds,
+/// rounded down, and to it 0 ms is no timeout at all. Less than one is over.
+fn time_left(elapsed: Duration) -> Option<Duration> {
+    let left = REQUEST_TIMEOUT.saturating_sub(elapsed);
+    (left >= Duration::from_millis(1)).then_some(left)
+}
+
+/// Read into `head`, where an incomplete request of `n` bytes already is,
+/// until the request is complete, the client stops or its time is up. How
+/// many bytes there are, and whether room is all that was missing.
+fn read_head(
+    conn: &mut TcpStream,
+    head: &mut [u8],
+    mut n: usize,
+    started: Instant,
+) -> (usize, bool) {
+    while n < head.len() {
+        let seen = n;
+        match conn.read(&mut head[n..]) {
+            Ok(0) | Err(_) => return (n, false),
+            Ok(k) => n += k,
+        }
+        // The blank line is looked for once: in what this read brought and
+        // the three bytes before it, not in the whole head every time.
+        if http::head_complete_from(&head[..n], seen) {
+            return (n, false);
+        }
+        // The timeout is for the head, not for each read of it: a client
+        // that sends a byte a second would otherwise keep the one thread
+        // that answers every hub for as long as the buffer has room.
+        let Some(left) = time_left(started.elapsed()) else {
+            return (n, false);
+        };
+        if conn.set_read_timeout(Some(left)).is_err() {
+            return (n, false);
+        }
+    }
+    (n, true)
+}
+
 /// One request on a status-only server, answered and closed.
 fn answer_status(conn: TcpStream, handler: &StatusHandler) {
     let _ = conn.set_nodelay(true);
     let _ = conn.set_read_timeout(Some(REQUEST_TIMEOUT));
+    let started = Instant::now();
     let mut sink = TcpSink(conn);
-    let mut head = [0u8; MAX_REQUEST_BYTES];
-    let mut n = 0;
-    while n < head.len() && !http::head_complete(&head[..n]) {
-        match sink.0.read(&mut head[n..]) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => n += k,
-        }
-    }
-    let _ = match http::parse_request(&head[..n], None) {
-        None => http::write_status(&mut sink, http::Status::BadRequest),
+    let mut reply = Reply(Vec::with_capacity(REPLY_BYTES));
+    // A hub's poll is one to two hundred bytes: it gets a buffer of its own
+    // size to clear, and the full one is made only for a head that outgrows
+    // it.
+    let mut short = [0u8; SHORT_REQUEST];
+    let mut full;
+    let (n, more) = read_head(&mut sink.0, &mut short, 0, started);
+    let head = if more {
+        full = [0u8; MAX_REQUEST_BYTES];
+        full[..n].copy_from_slice(&short);
+        let (n, _) = read_head(&mut sink.0, &mut full, n, started);
+        &full[..n]
+    } else {
+        &short[..n]
+    };
+    let _ = match http::parse_request(head, None) {
+        None => http::write_status(&mut reply, http::Status::BadRequest),
         Some(Request::Get {
             path: Path::Status(StatusQuery::Invalid),
             ..
-        }) => http::write_status(&mut sink, http::Status::BadRequest),
+        }) => http::write_status(&mut reply, http::Status::BadRequest),
         Some(Request::Get {
             path: Path::Status(query),
             ..
@@ -386,13 +478,14 @@ fn answer_status(conn: TcpStream, handler: &StatusHandler) {
                 StatusQuery::Nonce(n) => Some(n),
                 _ => None,
             };
-            http::write_json(&mut sink, 200, handler(nonce).as_bytes())
+            http::write_json(&mut reply, 200, handler(nonce).as_bytes())
         }
-        Some(Request::Get { .. }) => http::write_status(&mut sink, http::Status::NotFound),
+        Some(Request::Get { .. }) => http::write_status(&mut reply, http::Status::NotFound),
         Some(Request::Put { .. } | Request::Post { .. } | Request::Other) => {
-            http::write_status(&mut sink, http::Status::MethodNotAllowed)
+            http::write_status(&mut reply, http::Status::MethodNotAllowed)
         }
     };
+    let _ = sink.write(&reply.0);
 }
 
 /// Where [`listen`] is serving, once it is.
@@ -480,4 +573,80 @@ pub fn stop_senders() {
     let mut st = state();
     st.rtp = None;
     st.pcm = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What ESP-IDF 5.5's lwIP makes of a `timeval` (`sockets.c`,
+    /// `LWIP_SO_SNDRCVTIMEO_GET_MS`), from what Rust's `std` puts in it.
+    fn lwip_ms(d: Duration) -> u64 {
+        d.as_secs() * 1000 + u64::from(d.subsec_micros()) / 1000
+    }
+
+    /// A frame at a time, each pushed only once every reader has the one
+    /// before: a reader that is not told wakes 250 ms late, on its own.
+    #[test]
+    fn every_waiting_stream_is_told_of_a_frame() {
+        const ROUNDS: u64 = 300;
+        let slot = Arc::new(Slot::default());
+        let (took, taken) = mpsc::channel();
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (slot, took) = (Arc::clone(&slot), took.clone());
+                thread::spawn(move || {
+                    let mut source = SlotSource { slot, last: 0 };
+                    let mut scratch = [0u8; 8];
+                    for round in 0..ROUNDS {
+                        let packet = source.next_packet(&mut scratch).unwrap();
+                        assert_eq!(packet.data, round.to_le_bytes());
+                        took.send(()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        for round in 0..ROUNDS {
+            slot.publish(&Jpeg {
+                bytes: round.to_le_bytes().to_vec(),
+                width: 1,
+                height: 1,
+                timestamp: rusty_esp_core::time::Micros(round),
+            });
+            for _ in 0..3 {
+                taken.recv().unwrap();
+            }
+        }
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(slot.latest.lock().unwrap().waiting, 0);
+        let spent = started.elapsed();
+        assert!(spent < Duration::from_millis(250) * 40, "{spent:?}");
+    }
+
+    #[test]
+    fn a_head_timeout_is_never_the_one_that_waits_for_ever() {
+        let end = REQUEST_TIMEOUT.as_nanos() as u64;
+        let near = (0..3_000_000).step_by(997).map(|n| end - n);
+        for nanos in near.chain([
+            0,
+            1,
+            end / 2,
+            end - 1_000_000,
+            end - 999_999,
+            end + 1,
+            u64::MAX,
+        ]) {
+            let elapsed = Duration::from_nanos(nanos);
+            match time_left(elapsed) {
+                Some(left) => {
+                    assert!(lwip_ms(left) >= 1, "{elapsed:?} leaves {left:?}");
+                    assert_eq!(left, REQUEST_TIMEOUT - elapsed);
+                }
+                None => assert!(nanos > end - 1_000_000, "{elapsed:?} is not over"),
+            }
+        }
+    }
 }

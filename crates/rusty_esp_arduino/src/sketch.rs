@@ -28,11 +28,10 @@ fn begin_run() {
     }
 }
 
-/// After a pass: the watchdog fed.
+/// After a pass: the watchdog fed. Without a board `with` says so and there
+/// is nothing to feed; asking `installed` first locked the board twice.
 fn end_pass() {
-    if board::installed() {
-        let _ = board::with(|b| b.liveness_feed());
-    }
+    let _ = board::with(|b| b.liveness_feed());
 }
 
 /// Run `setup`, then `loop_once` forever, feeding the board's liveness

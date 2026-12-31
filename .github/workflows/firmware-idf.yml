@@ -18,8 +18,8 @@
 # WHAT A RED RUN MEANS
 #
 # Not necessarily that somebody broke something here. These firmwares take
-# the family crates by git URL on a default branch, so a sibling's change
-# lands in them without a commit in this repository. That is the usual cause
+# the family crates by published version and update them before the build, so
+# a sibling's release lands in them without a commit here. That is the usual cause
 # and the reason a weekly schedule is the right shape: the question is not
 # "did this push break it" but "does it still build".
 #
@@ -71,6 +71,8 @@ jobs:
         run: git config --global url."https://x-access-token:${JANUS_GIT_TOKEN}@github.com/".insteadOf "https://github.com/"
       # ESP-IDF, so: the toolchain AND ldproxy, which links an IDF app.
       - uses: esp-rs/xtensa-toolchain@v1.5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           default: true
           buildtargets: ${{ matrix.buildtargets }}
@@ -88,24 +90,20 @@ jobs:
           set -euo pipefail
           # `cargo update` FIRST, deliberately.
           #
-          # These firmwares take the family by git URL on a default branch,
-          # so a committed lockfile goes stale on its own -- no commit here
-          # required. And cargo does not quietly re-resolve that: it stops.
-          #
-          #   error: failed to select a version for the requirement
-          #   `rusty_esp_audio-esp = "*"` (locked to 0.1.0)
-          #   candidate versions found which didn't match: 0.1.1
-          #
-          # Four of this family's seven ESP-IDF firmwares were failing that
-          # way on 2026-09-21. Without this line the job would report a stale
-          # lock and a genuinely broken firmware identically, and the useful
-          # question -- does it still build against the family as it is
-          # today -- would go unasked.
+          # The family crates come from crates.io, by version. The lockfile
+          # says what was tested; this asks the other question -- does it
+          # still build against the family as it is published today.
           cargo update
+          # One `rusty_esp_core`, or the types do not match: taking some
+          # crates by git URL and the facade's from crates.io put two in the
+          # graph, and to the compiler those are two different crates.
+          test "$(grep -c '^name = "rusty_esp_core"$' Cargo.lock)" = 1
           cargo build --release
       # The partition table is not checked by a build -- only by a flash --
       # so an invalid one would otherwise be found on somebody's bench.
+      # A firmware without a table of its own uses one of ESP-IDF's.
       - name: the partition table parses
+        if: ${{ hashFiles(format('firmware/{0}/partitions.csv', matrix.project)) != '' }}
         working-directory: firmware/${{ matrix.project }}
         run: |
           set -euo pipefail

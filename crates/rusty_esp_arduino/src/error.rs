@@ -6,6 +6,7 @@
 //! not called" instead of guessing.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// What went wrong.
@@ -54,6 +55,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 static LAST: Mutex<Option<Error>> = Mutex::new(None);
 
+/// Whether [`LAST`] holds an error. Written only while `LAST` is locked, so
+/// that a success -- every call of a healthy loop -- reads one flag instead of
+/// locking a mutex to clear what is already clear.
+static PENDING: AtomicBool = AtomicBool::new(false);
+
 /// The reason for the most recent `false` or `None`, if any; cleared by the
 /// next successful call.
 pub fn last_error() -> Option<Error> {
@@ -61,11 +67,17 @@ pub fn last_error() -> Option<Error> {
 }
 
 pub(crate) fn record(e: Error) {
-    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    *last = Some(e);
+    PENDING.store(true, Ordering::Release);
 }
 
 pub(crate) fn clear() {
-    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if PENDING.load(Ordering::Acquire) {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = None;
+        PENDING.store(false, Ordering::Release);
+    }
 }
 
 /// Fold a result into a boolean, recording the error.

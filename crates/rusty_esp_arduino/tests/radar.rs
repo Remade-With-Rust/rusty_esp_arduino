@@ -25,12 +25,14 @@ fn a_sensor_reading_reaches_the_sketch_and_encodes_for_the_wire() {
         last_error()
     );
     assert!(radar::read().is_none());
+    assert_eq!(last_error(), Some(Error::NoBoard), "a read says so too");
     assert!(radar::config().is_none());
 
     board::install(HostBoard::new().unpaced());
 
     // a board with a sensor: nothing before begin
     assert!(radar::read().is_none(), "nothing before begin");
+    assert_eq!(last_error(), Some(Error::NotBegun("radar")));
     host::inject_presence(reading(120, 55, 1));
     assert!(radar::read().is_none(), "…even with a reading waiting");
 
@@ -46,7 +48,9 @@ fn a_sensor_reading_reaches_the_sketch_and_encodes_for_the_wire() {
     let first = radar::read().expect("the reading arrives");
     assert_eq!(first.moving_cm, 120);
     assert!(first.state.occupied());
+    assert_eq!(last_error(), None);
     assert!(radar::read().is_none(), "…and only once");
+    assert_eq!(last_error(), None, "not yet is not an error");
 
     host::inject_presence(reading(80, 90, 2));
     host::inject_presence(reading(200, 20, 3));

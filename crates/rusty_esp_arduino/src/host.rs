@@ -290,14 +290,41 @@ impl HostBoard {
         Micros(self.started.elapsed().as_micros() as u64)
     }
 
-    /// Sleep until item `seq` of a stream at `interval` is due.
-    fn pace(&self, seq: u64, interval: Duration) {
+    /// Sleep until `due` after the board's start.
+    fn pace(&self, due: Duration) {
         if !self.paced {
             return;
         }
-        let due = self.started + interval.saturating_mul(u32::try_from(seq).unwrap_or(u32::MAX));
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+        if let Some(wait) = (self.started + due).checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
+        }
+    }
+}
+
+/// When each item of a stream at a fixed interval is due, counted from the
+/// board's start. The due time is carried and added to, not multiplied out of
+/// the item's number: a `Duration` product divides 64-bit nanoseconds, which
+/// on a 32-bit chip is a library call for every frame and block.
+struct Schedule {
+    interval: Duration,
+    /// `interval` times the items so far, at most `u32::MAX` of them.
+    due: Duration,
+    items: u32,
+}
+
+impl Schedule {
+    fn every(interval: Duration) -> Self {
+        Schedule {
+            interval,
+            due: Duration::ZERO,
+            items: 0,
+        }
+    }
+
+    fn step(&mut self) {
+        if let Some(items) = self.items.checked_add(1) {
+            self.items = items;
+            self.due = self.due.saturating_add(self.interval);
         }
     }
 }
@@ -311,6 +338,8 @@ enum CamState {
         width: u16,
         height: u16,
         quality: u8,
+        /// The frames so far, for the time the pattern comes round again.
+        cycle: Cycle,
     },
     Dir {
         frames: Vec<(Vec<u8>, u16, u16)>,
@@ -318,15 +347,63 @@ enum CamState {
     },
 }
 
+/// The most bytes of encoded frames the pattern camera keeps, on a laptop. A
+/// pass of the pattern is as many frames as the picture has lines.
+const CYCLE_BYTES: usize = 16 << 20;
+
+/// The pattern's encoded frames. The marker moves down one line a frame and
+/// starts again at the top, so frame `n` and frame `n + height` are the same
+/// picture and, from the same encoder, the same bytes: after one pass there
+/// is nothing left to draw or to encode.
+struct Cycle {
+    frames: Vec<Vec<u8>>,
+    /// Frames in one pass; 0 once a pass turned out too big to keep.
+    period: usize,
+    bytes: usize,
+    next: usize,
+}
+
+impl Cycle {
+    fn of(period: usize) -> Self {
+        Cycle {
+            frames: Vec::new(),
+            period,
+            bytes: 0,
+            next: 0,
+        }
+    }
+
+    /// The next frame, once a whole pass is held.
+    fn replay(&mut self) -> Option<Vec<u8>> {
+        if self.period == 0 || self.frames.len() < self.period {
+            return None;
+        }
+        let frame = self.frames.get(self.next)?.clone();
+        self.next = (self.next + 1) % self.period;
+        Some(frame)
+    }
+
+    fn keep(&mut self, frame: &[u8]) {
+        if self.period == 0 {
+            return;
+        }
+        self.bytes += frame.len();
+        if self.bytes > CYCLE_BYTES {
+            *self = Cycle::of(0);
+        } else {
+            self.frames.push(frame.to_vec());
+        }
+    }
+}
+
 struct CamRun {
     state: CamState,
-    interval: Duration,
-    seq: u64,
+    schedule: Schedule,
 }
 
 impl CamRun {
     fn grab(&mut self, timestamp: Micros) -> Result<Jpeg> {
-        self.seq += 1;
+        self.schedule.step();
         match &mut self.state {
             CamState::Pattern {
                 pattern,
@@ -334,12 +411,22 @@ impl CamRun {
                 width,
                 height,
                 quality,
+                cycle,
             } => {
+                if let Some(bytes) = cycle.replay() {
+                    return Ok(Jpeg {
+                        bytes,
+                        width: *width,
+                        height: *height,
+                        timestamp,
+                    });
+                }
                 pattern.grab(rgb)?;
                 let mut jpeg = Vec::new();
                 let enc = rusty_jpeg::encode::Encoder::new(&mut jpeg, *quality);
                 enc.encode(rgb, *width, *height, rusty_jpeg::encode::ColorType::Rgb)
                     .map_err(|_| CoreError::Hardware)?;
+                cycle.keep(&jpeg);
                 Ok(Jpeg {
                     bytes: jpeg,
                     width: *width,
@@ -446,13 +533,12 @@ impl MicState {
 struct MicRun {
     state: MicState,
     block_bytes: usize,
-    interval: Duration,
-    seq: u64,
+    schedule: Schedule,
 }
 
 impl MicRun {
     fn read(&mut self, timestamp: Micros) -> Pcm {
-        self.seq += 1;
+        self.schedule.step();
         let n = self.block_bytes;
         match &mut self.state {
             MicState::Sine {
@@ -462,19 +548,7 @@ impl MicRun {
                 amplitude,
             } => {
                 let channels = usize::from(format.channels).max(1);
-                let frames = n / (2 * channels);
-                let mut bytes = Vec::with_capacity(frames * 2 * channels);
-                for _ in 0..frames {
-                    let v =
-                        (f32::from(*amplitude) * (core::f32::consts::TAU * *phase).sin()) as i16;
-                    *phase += *step;
-                    if *phase >= 1.0 {
-                        *phase -= 1.0;
-                    }
-                    for _ in 0..channels {
-                        bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
+                let bytes = sine_block(n / (2 * channels), channels, *step, phase, *amplitude);
                 Pcm {
                     format: *format,
                     bytes,
@@ -498,6 +572,34 @@ impl MicRun {
     }
 }
 
+/// `frames` sample frames of a tone, every channel the same, continuing from
+/// `phase` (in turns). The oscillator runs on locals and each frame's bytes
+/// are written into a place that is already there: pushing them asked, two
+/// bytes at a time, whether the block had room.
+fn sine_block(
+    frames: usize,
+    channels: usize,
+    step: f32,
+    phase: &mut f32,
+    amplitude: i16,
+) -> Vec<u8> {
+    let mut bytes = vec![0u8; frames * 2 * channels];
+    let amplitude = f32::from(amplitude);
+    let mut at = *phase;
+    for frame in bytes.chunks_exact_mut(2 * channels) {
+        let v = ((amplitude * (core::f32::consts::TAU * at).sin()) as i16).to_le_bytes();
+        at += step;
+        if at >= 1.0 {
+            at -= 1.0;
+        }
+        for sample in frame.chunks_exact_mut(2) {
+            sample.copy_from_slice(&v);
+        }
+    }
+    *phase = at;
+    bytes
+}
+
 fn load_wav(path: &Path) -> Result<(PcmFormat, Vec<u8>)> {
     let bytes = std::fs::read(path)?;
     let (header, data_at) = WavHeader::parse(&bytes)?;
@@ -507,7 +609,10 @@ fn load_wav(path: &Path) -> Result<(PcmFormat, Vec<u8>)> {
     let end = data_at
         .saturating_add(header.data_len as usize)
         .min(bytes.len());
-    let data = bytes.get(data_at..end).unwrap_or(&[]).to_vec();
+    let mut data = bytes.get(data_at..end).unwrap_or(&[]).to_vec();
+    // The file is played in a loop, so a partial frame at its end would shift
+    // every sample of the next pass.
+    data.truncate(data.len() - data.len() % format.frame_bytes());
     if data.is_empty() {
         return Err(Error::Io(format!("{}: no PCM data", path.display())));
     }
@@ -549,6 +654,7 @@ impl Board for HostBoard {
                     width,
                     height,
                     quality: config.quality.clamp(1, 100),
+                    cycle: Cycle::of(usize::from(height)),
                 }
             }
             Camera::JpegDir(dir) => CamState::Dir {
@@ -558,8 +664,7 @@ impl Board for HostBoard {
         };
         self.cam = Some(CamRun {
             state,
-            interval: Duration::from_micros(1_000_000 / u64::from(config.fps)),
-            seq: 0,
+            schedule: Schedule::every(Duration::from_micros(1_000_000 / u64::from(config.fps))),
         });
         Ok(())
     }
@@ -568,7 +673,7 @@ impl Board for HostBoard {
         let Some(run) = self.cam.as_ref() else {
             return Err(Error::NotBegun("camera"));
         };
-        self.pace(run.seq, run.interval);
+        self.pace(run.schedule.due);
         let timestamp = self.now();
         let Some(run) = self.cam.as_mut() else {
             return Err(Error::NotBegun("camera"));
@@ -608,8 +713,7 @@ impl Board for HostBoard {
         self.mic = Some(MicRun {
             state,
             block_bytes,
-            interval: Duration::from_millis(u64::from(config.frame_ms)),
-            seq: 0,
+            schedule: Schedule::every(Duration::from_millis(u64::from(config.frame_ms))),
         });
         Ok(())
     }
@@ -618,7 +722,7 @@ impl Board for HostBoard {
         let Some(run) = self.mic.as_ref() else {
             return Err(Error::NotBegun("microphone"));
         };
-        self.pace(run.seq, run.interval);
+        self.pace(run.schedule.due);
         let timestamp = self.now();
         let Some(run) = self.mic.as_mut() else {
             return Err(Error::NotBegun("microphone"));
@@ -777,80 +881,6 @@ impl Board for HostBoard {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn jpeg_size_reads_sof0_and_refuses_non_jpegs() {
-        // SOI, APP0 (2 bytes), SOF0 with 8 bytes of payload: precision 8,
-        // height 240, width 320, 1 component
-        let mut j = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02];
-        j.extend_from_slice(&[
-            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0xF0, 0x01, 0x40, 0x01, 0x01, 0x11, 0x00,
-        ]);
-        assert_eq!(jpeg_size(&j), Some((320, 240)));
-        assert_eq!(jpeg_size(b"RIFF"), None);
-        assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
-    }
-
-    #[test]
-    fn pattern_camera_delivers_jpegs_of_the_configured_size() {
-        let mut board = HostBoard::new().unpaced();
-        assert_eq!(board.cam_grab().unwrap_err(), Error::NotBegun("camera"));
-        board.cam_begin(&cam::Config::qvga_jpeg()).unwrap();
-        let frame = board.cam_grab().unwrap().unwrap();
-        assert_eq!((frame.width, frame.height), (320, 240));
-        assert_eq!(jpeg_size(&frame.bytes), Some((320, 240)));
-        assert!(frame.bytes.len() > 1000 && frame.bytes.len() < 100_000);
-    }
-
-    #[test]
-    fn sine_microphone_fills_blocks_of_the_configured_length() {
-        let mut board = HostBoard::new().unpaced();
-        assert_eq!(board.mic_read().unwrap_err(), Error::NotBegun("microphone"));
-        let config = mic::Config::pcm16_16k();
-        board.mic_begin(&config).unwrap();
-        let block = board.mic_read().unwrap().unwrap();
-        assert_eq!(block.bytes.len(), config.block_bytes());
-        assert_eq!(block.frames(), 320);
-        let peak = block
-            .bytes
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
-            .max()
-            .unwrap();
-        assert!(peak > 7000 && peak <= 8000, "peak {peak}");
-    }
-
-    #[test]
-    fn wav_microphone_loops_the_file_in_its_own_format() {
-        let format = PcmFormat::new(8000, 1, SampleFormat::I16).unwrap();
-        let data: Vec<u8> = (0..100i16).flat_map(i16::to_le_bytes).collect();
-        let header = WavHeader::pcm(format, data.len() as u32);
-        let mut file = vec![0u8; 64];
-        let n = header.write(&mut file).unwrap();
-        file.truncate(n);
-        file.extend_from_slice(&data);
-        let dir = std::env::temp_dir().join(format!("janus-arduino-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tone.wav");
-        std::fs::write(&path, &file).unwrap();
-        let mut board = HostBoard::new()
-            .with_microphone(Microphone::Wav(path))
-            .unpaced();
-        board
-            .mic_begin(&mic::Config::pcm16_16k().blocks_of_ms(30))
-            .unwrap();
-        let block = board.mic_read().unwrap().unwrap();
-        assert_eq!(block.format, format, "the file's format wins");
-        assert_eq!(block.bytes.len(), 480, "30 ms at 8 kHz mono i16");
-        assert_eq!(&block.bytes[..200], &data[..], "then it wraps");
-        assert_eq!(&block.bytes[200..400], &data[..]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 fn default_store() -> PathBuf {
     std::env::temp_dir().join("janus-host-kv")
 }
@@ -918,5 +948,245 @@ impl Rng for HostRng {
     fn fill(&mut self, buf: &mut [u8]) -> CoreResult<()> {
         rand::RngCore::fill_bytes(&mut rand::rng(), buf);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_carried_due_time_is_the_multiplied_one() {
+        for interval in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_micros(1_000_000 / 15),
+            Duration::from_micros(33_333),
+            Duration::from_millis(20),
+            Duration::new(4_294_967_295, 999_999_999),
+        ] {
+            let mut s = Schedule::every(interval);
+            for seq in 0..50_000u32 {
+                assert_eq!(s.due, interval.saturating_mul(seq), "{interval:?} x {seq}");
+                s.step();
+            }
+            // and the last item that counts stays the last, as the product's did
+            s.items = u32::MAX - 1;
+            s.due = interval.saturating_mul(u32::MAX - 1);
+            for _ in 0..3 {
+                s.step();
+                assert_eq!(s.due, interval.saturating_mul(u32::MAX));
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_size_reads_sof0_and_refuses_non_jpegs() {
+        // SOI, APP0 (2 bytes), SOF0 with 8 bytes of payload: precision 8,
+        // height 240, width 320, 1 component
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02];
+        j.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0xF0, 0x01, 0x40, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        assert_eq!(jpeg_size(&j), Some((320, 240)));
+        assert_eq!(jpeg_size(b"RIFF"), None);
+        assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+    }
+
+    #[test]
+    fn pattern_camera_delivers_jpegs_of_the_configured_size() {
+        let mut board = HostBoard::new().unpaced();
+        assert_eq!(board.cam_grab().unwrap_err(), Error::NotBegun("camera"));
+        board.cam_begin(&cam::Config::qvga_jpeg()).unwrap();
+        let frame = board.cam_grab().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (320, 240));
+        assert_eq!(jpeg_size(&frame.bytes), Some((320, 240)));
+        assert!(frame.bytes.len() > 1000 && frame.bytes.len() < 100_000);
+    }
+
+    /// The pattern frames of a camera, and the same frames all drawn and
+    /// encoded, which is how the camera made them.
+    fn pattern_frames(config: &cam::Config, frames: u32) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut board = HostBoard::new().unpaced();
+        board.cam_begin(config).unwrap();
+        let g = Geometry::new(config.width, config.height, PixelFormat::Rgb888).unwrap();
+        let mut pattern = TestPattern::new(g, config.fps).unwrap();
+        let mut rgb = vec![0u8; g.byte_len().unwrap()];
+        let (w, h) = (config.width as u16, config.height as u16);
+        (0..frames)
+            .map(|_| {
+                let frame = board.cam_grab().unwrap().unwrap();
+                assert_eq!((frame.width, frame.height), (w, h));
+                let mut pushed = Vec::new();
+                pattern.grab(&mut rgb).unwrap();
+                rusty_jpeg::encode::Encoder::new(&mut pushed, config.quality)
+                    .encode(&rgb, w, h, rusty_jpeg::encode::ColorType::Rgb)
+                    .unwrap();
+                (frame.bytes, pushed)
+            })
+            .unzip()
+    }
+
+    #[test]
+    fn a_pattern_that_comes_round_is_the_encoded_one_byte_for_byte() {
+        let config = cam::Config {
+            width: 32,
+            height: 24,
+            fps: 1000,
+            quality: 80,
+        };
+        // two and a half passes of the marker
+        let (frames, encoded) = pattern_frames(&config, 60);
+        assert!(frames == encoded);
+        assert!(frames[0] != frames[1] && frames[1] == frames[25]);
+    }
+
+    #[test]
+    fn a_cycle_too_big_to_keep_is_dropped_once() {
+        let mut cycle = Cycle::of(3);
+        cycle.keep(&[1]);
+        assert!(cycle.replay().is_none());
+        cycle.keep(&vec![2; CYCLE_BYTES]);
+        assert!(cycle.frames.is_empty());
+        for _ in 0..4 {
+            cycle.keep(&[3]);
+            assert!(cycle.replay().is_none());
+        }
+    }
+
+    #[test]
+    fn sine_microphone_fills_blocks_of_the_configured_length() {
+        let mut board = HostBoard::new().unpaced();
+        assert_eq!(board.mic_read().unwrap_err(), Error::NotBegun("microphone"));
+        let config = mic::Config::pcm16_16k();
+        board.mic_begin(&config).unwrap();
+        let block = board.mic_read().unwrap().unwrap();
+        assert_eq!(block.bytes.len(), config.block_bytes());
+        assert_eq!(block.frames(), 320);
+        let peak = block
+            .bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(peak > 7000 && peak <= 8000, "peak {peak}");
+    }
+
+    /// The block as it was first written, one push at a time.
+    fn sine_block_pushed(
+        frames: usize,
+        channels: usize,
+        step: f32,
+        phase: &mut f32,
+        amplitude: i16,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(frames * 2 * channels);
+        for _ in 0..frames {
+            let v = (f32::from(amplitude) * (core::f32::consts::TAU * *phase).sin()) as i16;
+            *phase += step;
+            if *phase >= 1.0 {
+                *phase -= 1.0;
+            }
+            for _ in 0..channels {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_tone_is_the_pushed_one_bit_for_bit() {
+        for channels in 1..=6 {
+            for freq in [0.0f32, 1.0, 440.0, 7_999.5, 15_999.0, 40_000.0, -300.0] {
+                for amplitude in [0, 1, 8000, i16::MAX, i16::MIN] {
+                    let step = freq / 16_000.0;
+                    let (mut a, mut b) = (0.0f32, 0.0f32);
+                    for frames in [0, 1, 7, 320, 333] {
+                        assert_eq!(
+                            sine_block(frames, channels, step, &mut a, amplitude),
+                            sine_block_pushed(frames, channels, step, &mut b, amplitude),
+                            "{channels} ch, {freq} Hz, {amplitude}"
+                        );
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wav_microphone_loops_the_file_in_its_own_format() {
+        let format = PcmFormat::new(8000, 1, SampleFormat::I16).unwrap();
+        let data: Vec<u8> = (0..100i16).flat_map(i16::to_le_bytes).collect();
+        let header = WavHeader::pcm(format, data.len() as u32);
+        let mut file = vec![0u8; 64];
+        let n = header.write(&mut file).unwrap();
+        file.truncate(n);
+        file.extend_from_slice(&data);
+        let dir = std::env::temp_dir().join(format!("janus-arduino-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tone.wav");
+        std::fs::write(&path, &file).unwrap();
+        let mut board = HostBoard::new()
+            .with_microphone(Microphone::Wav(path))
+            .unpaced();
+        board
+            .mic_begin(&mic::Config::pcm16_16k().blocks_of_ms(30))
+            .unwrap();
+        let block = board.mic_read().unwrap().unwrap();
+        assert_eq!(block.format, format, "the file's format wins");
+        assert_eq!(block.bytes.len(), 480, "30 ms at 8 kHz mono i16");
+        assert_eq!(&block.bytes[..200], &data[..], "then it wraps");
+        assert_eq!(&block.bytes[200..400], &data[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recording cut off mid-frame (a full card, a killed recorder) loops
+    /// on whole frames: a stray byte at its end used to shift every sample
+    /// after the first pass, and a stray sample swapped left and right.
+    #[test]
+    fn a_wav_cut_off_mid_frame_loops_on_whole_frames() {
+        let dir = std::env::temp_dir().join(format!("janus-arduino-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cut.wav");
+        let format = PcmFormat::new(8000, 2, SampleFormat::I16).unwrap();
+        let data: Vec<u8> = (0..50i16)
+            .flat_map(|i| [i, -i])
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        for cut in 0..4 {
+            let kept = &data[..data.len() - cut];
+            // the header still promises all of it
+            let header = WavHeader::pcm(format, data.len() as u32);
+            let mut file = vec![0u8; 64];
+            let n = header.write(&mut file).unwrap();
+            file.truncate(n);
+            file.extend_from_slice(kept);
+            std::fs::write(&path, &file).unwrap();
+            let mut board = HostBoard::new()
+                .with_microphone(Microphone::Wav(path.clone()))
+                .unpaced();
+            board.mic_begin(&mic::Config::pcm16_16k()).unwrap();
+            let whole = &kept[..kept.len() / 4 * 4];
+            let mut expect = whole.iter().copied().cycle();
+            for _ in 0..3 {
+                let block = board.mic_read().unwrap().unwrap();
+                assert_eq!(block.bytes.len(), 640);
+                let want: Vec<u8> = expect.by_ref().take(640).collect();
+                assert_eq!(block.bytes, want, "{cut} bytes short");
+            }
+        }
+        // less than one frame is no audio
+        std::fs::write(&path, {
+            let mut file = vec![0u8; 64];
+            let n = WavHeader::pcm(format, 3).write(&mut file).unwrap();
+            file.truncate(n);
+            file.extend_from_slice(&data[..3]);
+            file
+        })
+        .unwrap();
+        let mut board = HostBoard::new().with_microphone(Microphone::Wav(path));
+        assert!(board.mic_begin(&mic::Config::pcm16_16k()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

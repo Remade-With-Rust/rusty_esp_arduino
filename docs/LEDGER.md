@@ -104,3 +104,94 @@ Not run: a chip. The generated firmware's `EspBoard` (from `espino make`)
 implements `take_kv` over `EspNvsKv::open_unchecked` and `take_rng` over
 `EspRng::after_radio_start`; its first DID line on a serial port is the
 board's row.
+
+## Fewer instructions for the same bytes; two bugs (host counts, 2026-12-26 and 27)
+
+Counted, not timed, and nothing flashed. The bench runs this crate's own entry
+points and the shipping `loop_once` (`examples/cam_mic.rs`) on a board made of
+buffers. rv32imac: an exact instruction counter over a `std` with scripted
+sockets and a virtual clock; x86-64: callgrind over the counted region. Frames,
+responses, packets and counters are hashed on every run and no hash moved.
+
+| path (rv32imac, `opt-level = "s"`, as the S3 sketch is built) | before | after | |
+|---|---|---|---|
+| the shipping loop, 160 passes | 3,022,710 | 2,974,941 | -1.58 % |
+| two `/stream` viewers and RTP, 100 frames | 3,512,297 | 3,494,903 | -0.50 % |
+| mesh node: camera, microphone, four subscribers | 2,687,205 | 2,633,039 | -2.02 % |
+| mesh camera node, still scene, 300 passes | 2,365,442 | 2,278,674 | -3.67 % |
+| mesh sensor node: blocks and telemetry | 1,152,711 | 1,034,694 | -10.24 % |
+| mesh radar node, a reading one pass in ten | 467,275 | 303,498 | -35.05 % |
+| a polling loop, one call in 16 due | 1,202,477 | 1,065,791 | -11.37 % |
+| `/v1/status`: 20 polls and a page | 348,767 | 331,185 | -5.04 % |
+| `/v1/status`: 50 whole heads of five real clients | 351,890 | 323,770 | -7.99 % |
+| `/v1/status`: over-long and dripped requests | 135,365 | 100,344 | -25.87 % |
+
+60-93 % of the frame-carrying rows is the copy of the frame itself, which
+stays. Allocations: the shipping loop 481 -> 325, the sensor node 2,300 ->
+1,102. Every row falls at opt-level 3 and "z" too (the shipping loop -0.76 %
+and -2.16 %, the sensor node -12.6 % and -16.0 %). A push no longer broadcasts
+to a condvar nobody sleeps on; that is a dozen instructions in the bench and a
+lock and a list on ESP-IDF, which was not counted.
+
+The status rows stop at the socket, and one change there trades on both sides
+of it. A response is put together and sent once, where it went out in eight
+pieces: that is 8,830 instructions MORE in the 20-poll row (20,150 in the
+five-client row) and 143 fewer sends. What a send costs was counted too:
+ESP-IDF 5.5.1's own lwIP core (`tcp_write`, `tcp_output`, IPv4, the client's
+ACKs; IDF's Kconfig defaults, Nagle off as here), built for rv32imac at `-Os`,
+the same bytes at the client:
+
+| 20 responses through lwIP | in pieces | in one send | |
+|---|---|---|---|
+| the status JSON (8 segments, 1) | 392,839 | 71,952 | -81.7 % |
+| a 404 (4 segments, 1) | 189,062 | 60,385 | -68.1 % |
+
+So a JSON answer costs some 440 instructions more above the socket and 16,000
+fewer below it; the socket layer, the two context switches of every send and
+the driver come on top and are not counted.
+
+| laptop board (x86-64, opt-level 3) | before | after | |
+|---|---|---|---|
+| tone microphone, 30 blocks | 1,315,689 | 1,246,219 | -5.3 % |
+| pattern camera, 480 QVGA frames | 4,239,753,581 | 2,120,489,140 | -50.0 % |
+
+The pattern repeats every `height` frames and its encoded frames are kept (at
+most 16 MB). A laptop reading of the camera past that point is a copy, not a
+JPEG encode.
+
+Bugs, the first two with a test seen failing without the fix, the third with a
+check in the weekly job:
+
+- `listen_status`: a client that sent a byte now and then held the one thread
+  that answers every hub (9.9 s in the test). The timeout is for the head now.
+  A head with less than one whole millisecond left is over: lwIP rounds a
+  receive timeout down to milliseconds and takes 0 for no timeout, so on a chip
+  the first form of this fix could have waited for ever (found by review; the
+  unit test runs lwIP's arithmetic, no board has).
+- The laptop's WAV microphone looped a file cut off mid-frame out of step.
+- The S3 sketch took `rusty_esp_core` from git and, through the facade, from
+  crates.io: two crates, two sets of types. All family crates come from
+  crates.io now, and the weekly job refuses a graph with two.
+
+Tried and taken out (rv32imac "s" unless said):
+
+| idea | count |
+|---|---|
+| `mesh::service` with one state lock and the TXT record still moved out | +1,280 (idle), +1,000 (sensor) |
+| the viewer's source reads the clock only when it must wait | -2,600 of 3.5 M, 0.07 % |
+| room for the JPEG asked for once | -19,497 of 54.8 M, 0.04 % |
+| the encoder writes into a frame already there | -0.8 %, but -0.005 % on x86-64 at 3 and worse on rv32 at 3 |
+
+Not done, for the owner: `stream::push_jpeg` and the mesh pushes copy every
+frame even when nobody is listening. Skipping that copy would be the largest
+saving left, but a viewer or subscriber that joins gets the last frame pushed
+at once, and would then wait for the next.
+
+| gate | result |
+|---|---|
+| `cargo test --workspace` | 32 passed, 0 failed (21 before) |
+| `cargo test -p rusty_esp_arduino --features mesh` | 34 passed, 0 failed |
+| `cargo clippy --workspace --all-targets -- -D warnings`, and with `mesh` | clean |
+| `cargo fmt --all --check`; `cargo metadata` without the lock | clean |
+| `cargo deny check` | bans, licenses, sources ok; **advisories fail** on the lock as it was: `tokio`, `crypto-bigint` and `serde_json` need an update |
+| S3 sketch firmware, `cargo build --release` | links for `xtensa-esp32s3-espidf`, ESP-IDF 5.5, ELF 1,638,348 B; not flashed; built before the two commits of the 27th, not again |

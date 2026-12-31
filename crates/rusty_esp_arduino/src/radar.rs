@@ -79,11 +79,19 @@ pub fn begin(config: Config) -> bool {
     ok
 }
 
-/// The newest reading since the last call, or `None` when none is ready.
-/// Call it in the loop.
+/// The newest reading since the last call. Call it in the loop. `None` with
+/// no error recorded means "not yet"; `None` with [`crate::last_error`] set
+/// means something is wrong.
 #[must_use]
 pub fn read() -> Option<Presence> {
-    board::with(|b| b.radar_read()).ok().flatten()
+    error::some(board::with(|b| {
+        let reading = b.radar_read()?;
+        // a board that was not asked to start its sensor has none to be ready
+        if reading.is_none() && config().is_none() {
+            return Err(error::Error::NotBegun("radar"));
+        }
+        Ok(reading)
+    }))
 }
 
 /// The configuration [`begin`] was given, once it succeeded.

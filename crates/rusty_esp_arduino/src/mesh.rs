@@ -8,18 +8,18 @@
 //! same store, and is the same `did:mata`.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusty_esp_core::capability::{Capability, Chip, Declared, Manifest};
 use rusty_esp_iroh_core::media::{FLAG_KEY, PacketHeader, Subscribe};
 pub use rusty_esp_iroh_core::ota::OtaSink;
 use rusty_esp_iroh_host::mjpeg::CODEC_MJPEG;
-use rusty_esp_iroh_host::{Extras, MediaSource, Node, NodeConfig, NodeIdentity};
+use rusty_esp_iroh_host::{Extras, MediaSource, Node, NodeConfig, NodeIdentity, Polled};
 
-use crate::board::{self, Jpeg, Pcm};
+use crate::board::{self, Jpeg, Pcm, refill};
 use crate::error::{Error, Result, record};
 use crate::identity::{self, DynKv, DynRng};
 
@@ -119,7 +119,9 @@ impl Config {
 /// The latest frame of one codec, and how many have been pushed.
 struct Slot {
     seq: u32,
-    frame: Option<(u64, Arc<Vec<u8>>)>,
+    /// Subscribers asleep until the next frame.
+    waiting: u32,
+    frame: Option<(u64, Vec<u8>)>,
     closed: bool,
 }
 
@@ -135,6 +137,7 @@ impl Channel {
             codec,
             slot: Mutex::new(Slot {
                 seq: 0,
+                waiting: 0,
                 frame: None,
                 closed: false,
             }),
@@ -145,8 +148,29 @@ impl Channel {
     fn push(&self, timestamp_us: u64, bytes: &[u8]) {
         let mut g = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         g.seq = g.seq.wrapping_add(1);
-        g.frame = Some((timestamp_us, Arc::new(bytes.to_vec())));
-        self.cv.notify_all();
+        match &mut g.frame {
+            Some((at, held)) => {
+                *at = timestamp_us;
+                refill(held, bytes);
+            }
+            empty => *empty = Some((timestamp_us, bytes.to_vec())),
+        }
+        // Counted under the lock a waiter sleeps on, so none is missed.
+        if g.waiting > 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    /// Sleep until a push, a close or `at_most` has passed.
+    fn wait<'a>(&'a self, mut g: MutexGuard<'a, Slot>, at_most: Duration) -> MutexGuard<'a, Slot> {
+        g.waiting += 1;
+        let mut g = self
+            .cv
+            .wait_timeout(g, at_most)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        g.waiting -= 1;
+        g
     }
 
     fn close(&self) {
@@ -179,11 +203,35 @@ struct Shared {
     /// the owner pin changes and taken by `service()` on the sketch's thread,
     /// so the board is only ever touched from one thread.
     readvertise: Mutex<Option<Vec<(String, String)>>>,
+    /// Set after `readvertise` is filled and cleared before it is taken:
+    /// `service()` runs every pass and there is a record once an adoption.
+    readvertise_due: AtomicBool,
     /// Whether the node was adopted at the last poll, to notice the change.
     adopted_seen: AtomicU32,
     /// The firmware string of an update the node accepted into the boot
     /// slot, copied out of the node by the mesh thread.
     last_ota: Mutex<Option<String>>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            video: Channel::new(CODEC_MJPEG),
+            audio: Channel::new(CODEC_PCM),
+            telemetry: Channel::new(CODEC_TELEMETRY),
+            subscribers: AtomicU32::new(0),
+            frames: AtomicU32::new(0),
+            blocks: AtomicU32::new(0),
+            readings: AtomicU32::new(0),
+            node_sent: AtomicU32::new(0),
+            node_send_errors: AtomicU32::new(0),
+            node_subscribers: AtomicU32::new(0),
+            readvertise: Mutex::new(None),
+            readvertise_due: AtomicBool::new(false),
+            adopted_seen: AtomicU32::new(0),
+            last_ota: Mutex::new(None),
+        }
+    }
 }
 
 /// Which channel a subscriber joined.
@@ -194,8 +242,9 @@ enum Which {
     Telemetry,
 }
 
-/// One subscriber's view of a channel: every frame pushed after it joined,
-/// the newest when it fell behind, never a duplicate.
+/// One subscriber's view of a channel: the frame that was newest when it
+/// joined, if there was one, then every frame pushed after, the newest when
+/// it fell behind, never a duplicate.
 struct LatestFrames {
     shared: Arc<Shared>,
     which: Which,
@@ -205,16 +254,28 @@ struct LatestFrames {
 
 impl MediaSource for LatestFrames {
     fn next_packet(&mut self) -> Option<(PacketHeader, Vec<u8>)> {
-        let shared = Arc::clone(&self.shared);
+        loop {
+            match self.poll_packet(Duration::from_secs(1)) {
+                Polled::Packet(header, payload) => return Some((header, payload)),
+                Polled::Idle => {}
+                Polled::End => return None,
+            }
+        }
+    }
+
+    /// A sketch may push nothing for hours, so the wait ends when it was
+    /// asked to and the node can see that its subscriber has left.
+    fn poll_packet(&mut self, wait: Duration) -> Polled {
         let ch = match self.which {
-            Which::Video => &shared.video,
-            Which::Audio => &shared.audio,
-            Which::Telemetry => &shared.telemetry,
+            Which::Video => &self.shared.video,
+            Which::Audio => &self.shared.audio,
+            Which::Telemetry => &self.shared.telemetry,
         };
+        let until = Instant::now() + wait;
         let mut g = ch.slot.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if g.closed {
-                return None;
+                return Polled::End;
             }
             if g.seq != self.seen
                 && let Some((timestamp_us, bytes)) = &g.frame
@@ -228,13 +289,13 @@ impl MediaSource for LatestFrames {
                     len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
                 };
                 self.out_seq = self.out_seq.wrapping_add(1);
-                return Some((header, bytes.to_vec()));
+                return Polled::Packet(header, bytes.clone());
             }
-            g = ch
-                .cv
-                .wait_timeout(g, Duration::from_secs(1))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Polled::Idle;
+            }
+            g = ch.wait(g, left);
         }
     }
 
@@ -374,21 +435,7 @@ fn try_begin(config: Config) -> Result<()> {
     }
     ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    let shared = Arc::new(Shared {
-        video: Channel::new(CODEC_MJPEG),
-        audio: Channel::new(CODEC_PCM),
-        telemetry: Channel::new(CODEC_TELEMETRY),
-        subscribers: AtomicU32::new(0),
-        frames: AtomicU32::new(0),
-        blocks: AtomicU32::new(0),
-        readings: AtomicU32::new(0),
-        node_sent: AtomicU32::new(0),
-        node_send_errors: AtomicU32::new(0),
-        node_subscribers: AtomicU32::new(0),
-        readvertise: Mutex::new(None),
-        adopted_seen: AtomicU32::new(0),
-        last_ota: Mutex::new(None),
-    });
+    let shared = Arc::new(Shared::new());
     let factory_shared = Arc::clone(&shared);
     let counter_shared = Arc::clone(&shared);
     let factory: Factory = Arc::new(move |sub: &Subscribe| {
@@ -549,6 +596,9 @@ fn try_begin(config: Config) -> Result<()> {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) =
                             Some(node.sidecar_txt(&ips_for_txt));
+                        counter_shared
+                            .readvertise_due
+                            .store(true, Ordering::Release);
                     }
                     // An accepted update: the node has written and verified
                     // it and told the owner so. The sketch reads this and
@@ -617,7 +667,10 @@ fn try_begin(config: Config) -> Result<()> {
 /// `identity::begin`, or when the endpoint cannot bind.
 pub fn begin(config: Config) -> bool {
     match try_begin(config) {
-        Ok(()) => true,
+        Ok(()) => {
+            crate::error::clear();
+            true
+        }
         Err(e) => {
             record(e);
             false
@@ -635,30 +688,20 @@ fn with_state<R>(f: impl FnOnce(&State) -> R) -> Option<R> {
 /// Offer `frame` to every media subscriber (the newest frame wins when a
 /// subscriber is slower than the camera). `false` before `begin`.
 pub fn push_media(frame: &Jpeg) -> bool {
-    match with_state(|s| {
+    let offered = with_state(|s| {
         s.shared.video.push(frame.timestamp.0, &frame.bytes);
         s.shared.frames.fetch_add(1, Ordering::Relaxed);
-    }) {
-        Some(()) => true,
-        None => {
-            record(Error::NotBegun("mesh"));
-            false
-        }
-    }
+    });
+    crate::error::ok(offered.ok_or(Error::NotBegun("mesh")))
 }
 
 /// Offer `pcm` to every PCM subscriber. `false` before `begin`.
 pub fn push_media_pcm(pcm: &Pcm) -> bool {
-    match with_state(|s| {
+    let offered = with_state(|s| {
         s.shared.audio.push(pcm.timestamp.0, &pcm.bytes);
         s.shared.blocks.fetch_add(1, Ordering::Relaxed);
-    }) {
-        Some(()) => true,
-        None => {
-            record(Error::NotBegun("mesh"));
-            false
-        }
-    }
+    });
+    crate::error::ok(offered.ok_or(Error::NotBegun("mesh")))
 }
 
 /// Offer `reading` to every telemetry subscriber. The bytes are opaque to
@@ -667,16 +710,11 @@ pub fn push_media_pcm(pcm: &Pcm) -> bool {
 /// a home computer decodes them with. `false` before `begin`.
 pub fn push_telemetry(reading: &[u8]) -> bool {
     let at = crate::sketch::millis().saturating_mul(1000);
-    match with_state(|s| {
+    let offered = with_state(|s| {
         s.shared.telemetry.push(at, reading);
         s.shared.readings.fetch_add(1, Ordering::Relaxed);
-    }) {
-        Some(()) => true,
-        None => {
-            record(Error::NotBegun("mesh"));
-            false
-        }
-    }
+    });
+    crate::error::ok(offered.ok_or(Error::NotBegun("mesh")))
 }
 
 /// Give the node its turn. The node runs on its own thread, so this is the
@@ -686,7 +724,40 @@ pub fn push_telemetry(reading: &[u8]) -> bool {
 /// thread, is the one that publishes it -- one thread owns the board.
 #[must_use]
 pub fn service() -> Stats {
-    let pending: Option<Vec<(String, String)>> = with_state(|s| {
+    let Some((due, stats)) = with_state(|s| {
+        let due = s.shared.readvertise_due.load(Ordering::Acquire);
+        let stats = Stats {
+            subscribers: s.shared.subscribers.load(Ordering::Relaxed),
+            frames: u64::from(s.shared.frames.load(Ordering::Relaxed)),
+            blocks: u64::from(s.shared.blocks.load(Ordering::Relaxed)),
+            readings: u64::from(s.shared.readings.load(Ordering::Relaxed)),
+            sent: s.shared.node_sent.load(Ordering::Relaxed),
+            send_errors: s.shared.node_send_errors.load(Ordering::Relaxed),
+            node_subscribers: s.shared.node_subscribers.load(Ordering::Relaxed),
+        };
+        (due, stats)
+    }) else {
+        return Stats {
+            subscribers: 0,
+            frames: 0,
+            blocks: 0,
+            readings: 0,
+            sent: 0,
+            send_errors: 0,
+            node_subscribers: 0,
+        };
+    };
+    if due {
+        readvertise();
+    }
+    stats
+}
+
+/// Hand the board the TXT record the node left for it.
+#[cold]
+fn readvertise() {
+    let pending = with_state(|s| {
+        s.shared.readvertise_due.store(false, Ordering::Relaxed);
         s.shared
             .readvertise
             .lock()
@@ -701,24 +772,6 @@ pub fn service() -> Stats {
             record(Error::Io(format!("mesh: advertise_txt: {e:?}")));
         }
     }
-    with_state(|s| Stats {
-        subscribers: s.shared.subscribers.load(Ordering::Relaxed),
-        frames: u64::from(s.shared.frames.load(Ordering::Relaxed)),
-        blocks: u64::from(s.shared.blocks.load(Ordering::Relaxed)),
-        readings: u64::from(s.shared.readings.load(Ordering::Relaxed)),
-        sent: s.shared.node_sent.load(Ordering::Relaxed),
-        send_errors: s.shared.node_send_errors.load(Ordering::Relaxed),
-        node_subscribers: s.shared.node_subscribers.load(Ordering::Relaxed),
-    })
-    .unwrap_or(Stats {
-        subscribers: 0,
-        frames: 0,
-        blocks: 0,
-        readings: 0,
-        sent: 0,
-        send_errors: 0,
-        node_subscribers: 0,
-    })
 }
 
 /// The node's DID (the device's, from `identity`).
@@ -780,5 +833,77 @@ pub fn end() {
         if let Some(t) = s.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each frame is pushed only once every reader has the one before: a
+    /// reader that is not told wakes a second late, on its own.
+    #[test]
+    fn every_waiting_subscriber_is_told_of_a_push_and_of_the_end() {
+        const ROUNDS: u32 = 300;
+        let channel = Arc::new(Channel::new(CODEC_PCM));
+        let (took, taken) = mpsc::channel();
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (channel, took) = (Arc::clone(&channel), took.clone());
+                thread::spawn(move || {
+                    let mut seen = 0;
+                    let mut g = channel.slot.lock().unwrap();
+                    while !g.closed {
+                        if g.seq == seen {
+                            g = channel.wait(g, Duration::from_secs(1));
+                            continue;
+                        }
+                        seen = g.seq;
+                        assert_eq!(
+                            g.frame,
+                            Some((u64::from(seen), seen.to_le_bytes().to_vec()))
+                        );
+                        took.send(()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        for round in 1..=ROUNDS {
+            channel.push(u64::from(round), &round.to_le_bytes());
+            for _ in 0..3 {
+                taken.recv().unwrap();
+            }
+        }
+        channel.close();
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(channel.slot.lock().unwrap().waiting, 0);
+        let spent = started.elapsed();
+        assert!(spent < Duration::from_secs(20), "{spent:?}");
+    }
+
+    /// Without this the thread of a subscriber that left stays until the
+    /// sketch pushes again, which may be never.
+    #[test]
+    fn a_silent_sketch_lets_the_node_look_at_its_subscriber() {
+        let shared = Arc::new(Shared::new());
+        let mut frames = LatestFrames {
+            shared: Arc::clone(&shared),
+            which: Which::Telemetry,
+            seen: 0,
+            out_seq: 0,
+        };
+        let wait = Duration::from_millis(20);
+        assert!(matches!(frames.poll_packet(wait), Polled::Idle));
+        shared.telemetry.push(7, &[1, 2]);
+        // what is there is taken even with no time to wait, and only once
+        let got = frames.poll_packet(Duration::ZERO);
+        assert!(matches!(got, Polled::Packet(h, p) if h.timestamp_us == 7 && p == [1, 2]));
+        assert!(matches!(frames.poll_packet(wait), Polled::Idle));
+        shared.telemetry.close();
+        assert!(matches!(frames.poll_packet(wait), Polled::End));
+        assert!(frames.next_packet().is_none());
     }
 }
