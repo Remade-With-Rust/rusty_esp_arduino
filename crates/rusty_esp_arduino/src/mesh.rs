@@ -162,11 +162,7 @@ impl Channel {
     }
 
     /// Sleep until a push, a close or `at_most` has passed.
-    fn wait<'a>(
-        &'a self,
-        mut g: MutexGuard<'a, Slot>,
-        at_most: Duration,
-    ) -> MutexGuard<'a, Slot> {
+    fn wait<'a>(&'a self, mut g: MutexGuard<'a, Slot>, at_most: Duration) -> MutexGuard<'a, Slot> {
         g.waiting += 1;
         let mut g = self
             .cv
