@@ -881,6 +881,76 @@ impl Board for HostBoard {
     }
 }
 
+fn default_store() -> PathBuf {
+    std::env::temp_dir().join("janus-host-kv")
+}
+
+/// A [`Kv`] over a directory: one file per key, the value its bytes. The
+/// laptop's stand-in for NVS — nothing here is encrypted, which is why the
+/// default directory is a temp one and a firmware never uses this type.
+#[derive(Debug, Clone)]
+pub struct FileKv {
+    dir: PathBuf,
+}
+
+impl FileKv {
+    /// Open (creating) `dir`.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        Ok(FileKv {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    fn path(&self, key: &str) -> PathBuf {
+        self.dir.join(key)
+    }
+}
+
+impl Kv for FileKv {
+    fn get(&self, key: &str, out: &mut [u8]) -> CoreResult<Option<usize>> {
+        check_key(key)?;
+        match std::fs::read(self.path(key)) {
+            Ok(value) => {
+                if out.len() < value.len() {
+                    return Err(CoreError::BufferTooSmall {
+                        needed: value.len(),
+                    });
+                }
+                out[..value.len()].copy_from_slice(&value);
+                Ok(Some(value.len()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(CoreError::Hardware),
+        }
+    }
+
+    fn put(&mut self, key: &str, value: &[u8]) -> CoreResult<()> {
+        check_key(key)?;
+        std::fs::write(self.path(key), value).map_err(|_| CoreError::Hardware)
+    }
+
+    fn remove(&mut self, key: &str) -> CoreResult<bool> {
+        check_key(key)?;
+        match std::fs::remove_file(self.path(key)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(CoreError::Hardware),
+        }
+    }
+}
+
+/// The operating system's random source as the family's [`Rng`] seam.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HostRng;
+
+impl Rng for HostRng {
+    fn fill(&mut self, buf: &mut [u8]) -> CoreResult<()> {
+        rand::RngCore::fill_bytes(&mut rand::rng(), buf);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,75 +1188,5 @@ mod tests {
         let mut board = HostBoard::new().with_microphone(Microphone::Wav(path));
         assert!(board.mic_begin(&mic::Config::pcm16_16k()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-fn default_store() -> PathBuf {
-    std::env::temp_dir().join("janus-host-kv")
-}
-
-/// A [`Kv`] over a directory: one file per key, the value its bytes. The
-/// laptop's stand-in for NVS — nothing here is encrypted, which is why the
-/// default directory is a temp one and a firmware never uses this type.
-#[derive(Debug, Clone)]
-pub struct FileKv {
-    dir: PathBuf,
-}
-
-impl FileKv {
-    /// Open (creating) `dir`.
-    pub fn open(dir: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        Ok(FileKv {
-            dir: dir.to_path_buf(),
-        })
-    }
-
-    fn path(&self, key: &str) -> PathBuf {
-        self.dir.join(key)
-    }
-}
-
-impl Kv for FileKv {
-    fn get(&self, key: &str, out: &mut [u8]) -> CoreResult<Option<usize>> {
-        check_key(key)?;
-        match std::fs::read(self.path(key)) {
-            Ok(value) => {
-                if out.len() < value.len() {
-                    return Err(CoreError::BufferTooSmall {
-                        needed: value.len(),
-                    });
-                }
-                out[..value.len()].copy_from_slice(&value);
-                Ok(Some(value.len()))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(CoreError::Hardware),
-        }
-    }
-
-    fn put(&mut self, key: &str, value: &[u8]) -> CoreResult<()> {
-        check_key(key)?;
-        std::fs::write(self.path(key), value).map_err(|_| CoreError::Hardware)
-    }
-
-    fn remove(&mut self, key: &str) -> CoreResult<bool> {
-        check_key(key)?;
-        match std::fs::remove_file(self.path(key)) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err(CoreError::Hardware),
-        }
-    }
-}
-
-/// The operating system's random source as the family's [`Rng`] seam.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HostRng;
-
-impl Rng for HostRng {
-    fn fill(&mut self, buf: &mut [u8]) -> CoreResult<()> {
-        rand::RngCore::fill_bytes(&mut rand::rng(), buf);
-        Ok(())
     }
 }
